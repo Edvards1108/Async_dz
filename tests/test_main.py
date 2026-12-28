@@ -1,4 +1,4 @@
-"""Тесты Дня 1: базовый асинхронный HTTP-клиент."""
+"""Тесты Дней 1–2: HTTP-клиент и парсинг HTML."""
 
 from __future__ import annotations
 
@@ -13,10 +13,65 @@ from pathlib import Path
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from bs4 import BeautifulSoup
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from crawler_day1 import AsyncCrawler
+from crawler_day2 import AsyncCrawler as AsyncCrawlerDay2
+from crawler_day2 import HTMLParser
+
+
+PAGE_URL = "https://example.com/page"
+
+DAY2_HTML = """<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <title>Демо-страница</title>
+    <meta name="description" content="Описание демо-страницы">
+    <meta name="keywords" content="python, asyncio, crawler">
+</head>
+<body>
+    <h1>Заголовок H1</h1>
+    <h2>Заголовок H2</h2>
+    <h3>Заголовок H3</h3>
+    <p>Основной <b>текст</b> страницы.</p>
+    <div id="content"><p>Только этот текст.</p></div>
+    <a href="/about">О нас</a>
+    <a href="docs/page.html">Документация</a>
+    <a href="../up">Вверх</a>
+    <a href="//cdn.example.net/lib.js">CDN</a>
+    <a href="https://external.example.org/x">Внешняя</a>
+    <a href="mailto:test@example.com">Почта</a>
+    <a href="javascript:void(0)">JS</a>
+    <a href="">Пустая</a>
+    <a href="/about">Дубль</a>
+    <img src="/images/logo.png" alt="Логотип">
+    <img src="https://cdn.example.org/pic.jpg">
+    <table>
+        <thead><tr><th>Имя</th><th>Балл</th></tr></thead>
+        <tbody><tr><td>Анна</td><td>5</td></tr></tbody>
+    </table>
+    <ul><li>Пункт 1</li><li>Пункт 2</li></ul>
+    <ol><li>Первый</li><li>Второй</li></ol>
+    <script>var x = "не текст";</script>
+</body>
+</html>
+"""
+
+BROKEN_HTML = (
+    "<html><body><h1>Битый заголовок</h1>"
+    "<p>Текст без закрытия<div><a href='/broken'>ссылка"
+)
+
+EXPECTED_LINKS = [
+    "https://example.com/about",
+    "https://example.com/docs/page.html",
+    "https://example.com/up",
+    "https://cdn.example.net/lib.js",
+    "https://external.example.org/x",
+]
 
 
 def create_app() -> web.Application:
@@ -34,9 +89,13 @@ def create_app() -> web.Application:
         await asyncio.sleep(float(request.match_info["seconds"]))
         return web.Response(text="<h1>Delayed</h1>", content_type="text/html")
 
+    async def day2_page(_request: web.Request) -> web.Response:
+        return web.Response(text=DAY2_HTML, content_type="text/html")
+
     app.router.add_get("/ok", ok)
     app.router.add_get("/slow", slow)
     app.router.add_get("/delay/{seconds}", delayed)
+    app.router.add_get("/day2", day2_page)
     return app
 
 
@@ -165,6 +224,179 @@ def test_parallel_faster_than_sequential() -> None:
     asyncio.run(scenario())
 
 
+def test_day2_parse_html_valid() -> None:
+    """Валидный HTML: возвращаются url, title, text, links и metadata."""
+    result = asyncio.run(HTMLParser().parse_html(DAY2_HTML, PAGE_URL))
+
+    assert result["url"] == PAGE_URL
+    assert result["title"] == "Демо-страница"
+    assert "Основной текст страницы." in result["text"]
+    assert "не текст" not in result["text"]
+    assert result["links"] == EXPECTED_LINKS
+    assert result["metadata"] == {
+        "title": "Демо-страница",
+        "description": "Описание демо-страницы",
+        "keywords": ["python", "asyncio", "crawler"],
+    }
+
+
+def test_day2_extract_links_and_relative_urls() -> None:
+    """Ссылки становятся абсолютными; мусор и дубликаты отбрасываются."""
+    parser = HTMLParser()
+    soup = BeautifulSoup(DAY2_HTML, "lxml")
+
+    assert parser.extract_links(soup, PAGE_URL) == EXPECTED_LINKS
+    assert (
+        parser.extract_links(soup, PAGE_URL, include_external=False)
+        == EXPECTED_LINKS[:3]
+    )
+
+
+def test_day2_extract_text_and_metadata() -> None:
+    """Текст извлекается с учётом selector; мета-теги — в словарь."""
+    parser = HTMLParser()
+    soup = BeautifulSoup(DAY2_HTML, "lxml")
+
+    text = parser.extract_text(soup)
+    assert "Основной текст страницы." in text
+    assert "Только этот текст." in text
+    assert "не текст" not in text
+    assert parser.extract_text(soup, selector="h1") == "Заголовок H1"
+    assert parser.extract_text(soup, selector="#content") == "Только этот текст."
+    assert parser.extract_text(soup, selector=".missing") == ""
+
+    assert parser.extract_metadata(soup) == {
+        "title": "Демо-страница",
+        "description": "Описание демо-страницы",
+        "keywords": ["python", "asyncio", "crawler"],
+    }
+    minimal = BeautifulSoup("<p>Привет</p>", "lxml")
+    assert parser.extract_metadata(minimal) == {
+        "title": "",
+        "description": "",
+        "keywords": [],
+    }
+
+
+def test_day2_extract_specific_data() -> None:
+    """Изображения, заголовки, таблицы и списки извлекаются полностью."""
+    parser = HTMLParser()
+    soup = BeautifulSoup(DAY2_HTML, "lxml")
+
+    assert parser.extract_images(soup, PAGE_URL) == [
+        {"src": "https://example.com/images/logo.png", "alt": "Логотип"},
+        {"src": "https://cdn.example.org/pic.jpg", "alt": ""},
+    ]
+    assert parser.extract_headings(soup) == [
+        {"level": 1, "text": "Заголовок H1"},
+        {"level": 2, "text": "Заголовок H2"},
+        {"level": 3, "text": "Заголовок H3"},
+    ]
+    assert parser.extract_tables(soup) == [
+        [["Имя", "Балл"], ["Анна", "5"]]
+    ]
+    assert parser.extract_lists(soup) == [
+        {"tag": "ul", "items": ["Пункт 1", "Пункт 2"]},
+        {"tag": "ol", "items": ["Первый", "Второй"]},
+    ]
+
+
+def test_day2_broken_html_returns_partial_result() -> None:
+    """Битый HTML не роняет парсер и даёт частичный результат."""
+    result = asyncio.run(HTMLParser().parse_html(BROKEN_HTML, PAGE_URL))
+
+    assert result["url"] == PAGE_URL
+    assert "Битый заголовок" in result["text"]
+    assert any(link.endswith("/broken") for link in result["links"])
+    assert result["title"] == ""
+    assert result["tables"] == []
+
+
+def test_day2_empty_html_returns_defaults() -> None:
+    """Пустой HTML: возвращается структура с пустыми значениями."""
+    result = asyncio.run(HTMLParser().parse_html("", PAGE_URL))
+
+    assert result["url"] == PAGE_URL
+    assert result["title"] == ""
+    assert result["text"] == ""
+    assert result["links"] == []
+    assert result["metadata"] == {
+        "title": "",
+        "description": "",
+        "keywords": [],
+    }
+    assert result["images"] == []
+    assert result["headings"] == []
+    assert result["tables"] == []
+    assert result["lists"] == []
+
+
+def test_day2_partial_result_on_extractor_error() -> None:
+    """Ошибка одного извлекателя не обнуляет остальные поля."""
+
+    class FailingLinksParser(HTMLParser):
+        def extract_links(
+            self,
+            soup: BeautifulSoup,
+            base_url: str,
+            **kwargs: object,
+        ) -> list[str]:
+            raise RuntimeError("links failed")
+
+    parser = FailingLinksParser()
+    case = unittest.TestCase()
+    with case.assertLogs("crawler_day2", level="WARNING") as logs:
+        result = asyncio.run(parser.parse_html(DAY2_HTML, PAGE_URL))
+
+    assert result["title"] == "Демо-страница"
+    assert result["links"] == []
+    assert result["text"] != ""
+    assert result["images"]
+    assert any("links" in line for line in logs.output)
+
+
+def test_day2_fetch_and_parse() -> None:
+    """fetch_and_parse загружает страницу и возвращает разобранные данные."""
+
+    async def scenario() -> None:
+        async with run_test_server() as server:
+            url = str(server.make_url("/day2"))
+            about_url = str(server.make_url("/about"))
+            image_url = str(server.make_url("/images/logo.png"))
+
+            async with AsyncCrawlerDay2(max_concurrent=2) as crawler:
+                result = await crawler.fetch_and_parse(url)
+
+        assert result["url"] == url
+        assert result["title"] == "Демо-страница"
+        assert "Основной текст страницы." in result["text"]
+        assert about_url in result["links"]
+        assert result["images"][0]["src"] == image_url
+        assert len(result["headings"]) == 3
+        assert result["tables"] == [[["Имя", "Балл"], ["Анна", "5"]]]
+        assert result["metadata"]["description"] == "Описание демо-страницы"
+
+    asyncio.run(scenario())
+
+
+def test_day2_fetch_and_parse_failed_load() -> None:
+    """Ошибка загрузки: fetch_and_parse возвращает пустую структуру."""
+
+    async def scenario() -> None:
+        async with run_test_server() as server:
+            url = str(server.make_url("/missing"))
+            async with AsyncCrawlerDay2() as crawler:
+                result = await crawler.fetch_and_parse(url)
+
+        assert result["url"] == url
+        assert result["title"] == ""
+        assert result["text"] == ""
+        assert result["links"] == []
+        assert result["images"] == []
+
+    asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     test_fetch_url_success()
     test_fetch_url_nonexistent()
@@ -172,4 +404,13 @@ if __name__ == "__main__":
     test_fetch_url_connection_error()
     test_fetch_urls_skips_failed()
     test_parallel_faster_than_sequential()
-    print("\nВсе тесты Дня 1 пройдены!")
+    test_day2_parse_html_valid()
+    test_day2_extract_links_and_relative_urls()
+    test_day2_extract_text_and_metadata()
+    test_day2_extract_specific_data()
+    test_day2_broken_html_returns_partial_result()
+    test_day2_empty_html_returns_defaults()
+    test_day2_partial_result_on_extractor_error()
+    test_day2_fetch_and_parse()
+    test_day2_fetch_and_parse_failed_load()
+    print("\nВсе тесты Дней 1–2 пройдены!")

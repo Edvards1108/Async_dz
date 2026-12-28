@@ -1,4 +1,4 @@
-"""Демонстрация Дня 1 — базового асинхронного HTTP-клиента.
+"""Демонстрация Дней 1–2: HTTP-клиент и парсинг HTML.
 
 Запуск из корня репозитория:
     python -B src/main.py
@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+from typing import Any
 
 from crawler_day1 import AsyncCrawler
+from crawler_day2 import AsyncCrawler as AsyncCrawlerDay2
 from utils import setup_logging
 
 DEMO_URLS = [
@@ -23,6 +26,15 @@ DEMO_URLS = [
     "https://httpbingo.org/delay/1",
 ]
 MAX_CONCURRENT = 5
+
+DEMO_DAY2_URLS = [
+    "https://example.com",
+    "https://httpbin.org/links/10/0",
+    "https://www.python.org",
+    "https://docs.python.org/3/library/asyncio.html",
+]
+LINKS_PREVIEW = 5
+HEADINGS_PREVIEW = 5
 
 
 def print_statuses(urls: list[str], pages: dict[str, str]) -> None:
@@ -71,10 +83,51 @@ async def demo_day1() -> None:
             )
 
 
+def _page_summary(result: dict[str, Any]) -> dict[str, Any]:
+    """Краткая сводка по результату fetch_and_parse для печати."""
+    return {
+        "url": result["url"],
+        "title": result["title"],
+        "text_length": len(result["text"]),
+        "links_count": len(result["links"]),
+        "links": result["links"][:LINKS_PREVIEW],
+        "images_count": len(result["images"]),
+        "headings": [
+            heading["text"] for heading in result["headings"][:HEADINGS_PREVIEW]
+        ],
+        "tables_count": len(result["tables"]),
+        "lists_count": len(result["lists"]),
+    }
+
+
+async def demo_day2() -> None:
+    """День 2: загрузка и парсинг нескольких страниц, вывод статистики."""
+    print("\n=== День 2. Парсинг HTML ===")
+    async with AsyncCrawlerDay2(max_concurrent=MAX_CONCURRENT) as crawler:
+        started = time.perf_counter()
+        results = await asyncio.gather(
+            *(crawler.fetch_and_parse(url) for url in DEMO_DAY2_URLS)
+        )
+        elapsed = time.perf_counter() - started
+
+    loaded = sum(1 for result in results if result["text"] or result["title"])
+    print(
+        f"Загружено и разобрано страниц: {loaded} из {len(results)} "
+        f"за {elapsed:.2f} с"
+    )
+    for result in results:
+        print(json.dumps(_page_summary(result), ensure_ascii=False, indent=2))
+
+    total_links = sum(len(result["links"]) for result in results)
+    total_text = sum(len(result["text"]) for result in results)
+    print(f"\nИтого: ссылок — {total_links}, символов текста — {total_text}")
+
+
 async def main() -> None:
-    """Настроить логирование и запустить демонстрацию Дня 1."""
+    """Настроить логирование и запустить демонстрации Дней 1 и 2."""
     setup_logging()
     await demo_day1()
+    await demo_day2()
 
 
 if __name__ == "__main__":
