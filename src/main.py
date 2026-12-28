@@ -1,4 +1,4 @@
-"""Демонстрация Дней 1–2: HTTP-клиент и парсинг HTML.
+"""Демонстрация Дней 1–3: HTTP-клиент, парсинг HTML и обход сайта.
 
 Запуск из корня репозитория:
     python -B src/main.py
@@ -9,10 +9,14 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from pathlib import Path
 from typing import Any
+
+from aiohttp import web
 
 from crawler_day1 import AsyncCrawler
 from crawler_day2 import AsyncCrawler as AsyncCrawlerDay2
+from crawler_day3 import AsyncCrawler as AsyncCrawlerDay3
 from utils import setup_logging
 
 DEMO_URLS = [
@@ -35,6 +39,27 @@ DEMO_DAY2_URLS = [
 ]
 LINKS_PREVIEW = 5
 HEADINGS_PREVIEW = 5
+
+DEMO_DAY3_PAGES = {
+    "/": (
+        "Главная",
+        [
+            "/about",
+            "/docs/",
+            "/docs/guide",
+            "/private",
+            "/missing",
+            "https://external.example.org/page",
+            "/about",
+        ],
+    ),
+    "/about": ("О проекте", ["/"]),
+    "/docs/": ("Документация", ["/docs/guide"]),
+    "/docs/guide": ("Руководство", ["/docs/guide/deep"]),
+    "/docs/guide/deep": ("Глубокий раздел", ["/docs/guide/deep/deeper"]),
+    "/docs/guide/deep/deeper": ("Слишком глубоко", []),
+    "/private": ("Приватная", []),
+}
 
 
 def print_statuses(urls: list[str], pages: dict[str, str]) -> None:
@@ -123,11 +148,76 @@ async def demo_day2() -> None:
     print(f"\nИтого: ссылок — {total_links}, символов текста — {total_text}")
 
 
+def _create_day3_demo_app() -> web.Application:
+    """Небольшой локальный сайт для демонстрации обхода."""
+    app = web.Application()
+
+    async def page(request: web.Request) -> web.Response:
+        data = DEMO_DAY3_PAGES.get(request.path)
+        if data is None:
+            raise web.HTTPNotFound()
+        title, links = data
+        anchors = "".join(f'<a href="{href}">{href}</a>' for href in links)
+        html = (
+            f"<html><head><title>{title}</title></head>"
+            f"<body><h1>{title}</h1>{anchors}</body></html>"
+        )
+        return web.Response(text=html, content_type="text/html")
+
+    app.router.add_get("/{path:.*}", page)
+    return app
+
+
+async def demo_day3() -> None:
+    """День 3: обход локального сайта с очередью, глубиной и фильтрами."""
+    print("\n=== День 3. Очередь, глубина и конкурентность ===")
+
+    app = _create_day3_demo_app()
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    host, port = runner.addresses[0]
+    start_url = f"http://{host}:{port}/"
+
+    try:
+        async with AsyncCrawlerDay3(
+            max_concurrent=3, max_depth=2, per_domain_limit=2
+        ) as crawler:
+            results = await crawler.crawl(
+                start_urls=[start_url],
+                max_pages=20,
+                same_domain_only=True,
+                exclude_patterns=[r"/private$"],
+            )
+
+            print(f"\nОбработано страниц: {len(results)}")
+            print(f"Ошибок: {len(crawler.failed_urls)}")
+            print(f"Посещено URL: {len(crawler.visited_urls)}")
+            for url, result in results.items():
+                depth = crawler.url_depths.get(url, 0)
+                print(f"  [глубина {depth}] {result['title']} — {url}")
+            for url, error in crawler.failed_urls.items():
+                print(f"  [ошибка] {url} — {error}")
+            print(f"Статистика очереди: {crawler.queue.get_stats()}")
+    finally:
+        await runner.cleanup()
+
+    output_path = Path(__file__).resolve().parents[1] / "data" / "day3_results.json"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(results, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    print(f"Результаты сохранены: {output_path}")
+
+
 async def main() -> None:
-    """Настроить логирование и запустить демонстрации Дней 1 и 2."""
+    """Настроить логирование и запустить демонстрации Дней 1–3."""
     setup_logging()
     await demo_day1()
     await demo_day2()
+    await demo_day3()
 
 
 if __name__ == "__main__":

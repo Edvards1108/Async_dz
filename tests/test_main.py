@@ -1,4 +1,4 @@
-"""Тесты Дней 1–2: HTTP-клиент и парсинг HTML."""
+"""Тесты Дней 1–3: HTTP-клиент, парсинг HTML и обход сайта."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from crawler_day1 import AsyncCrawler
 from crawler_day2 import AsyncCrawler as AsyncCrawlerDay2
 from crawler_day2 import HTMLParser
+from crawler_day3 import AsyncCrawler as AsyncCrawlerDay3
+from crawler_day3 import CrawlerQueue, SemaphoreManager
 
 
 PAGE_URL = "https://example.com/page"
@@ -73,6 +75,29 @@ EXPECTED_LINKS = [
     "https://external.example.org/x",
 ]
 
+DAY3_PAGES = {
+    "/": (
+        "Главная",
+        [
+            "/section/one",
+            "/section/two",
+            "/private",
+            "/docs/index",
+            "/missing",
+            "https://external.example.org/page",
+            "/section/one",
+            "/section/one#frag",
+        ],
+    ),
+    "/section/one": ("Раздел 1", ["/section/one/child", "/"]),
+    "/section/one/child": ("Дочерняя страница", ["/section/one/child/grandchild"]),
+    "/section/one/child/grandchild": ("Внучка", []),
+    "/section/two": ("Раздел 2", []),
+    "/docs/index": ("Документация", ["/docs/page"]),
+    "/docs/page": ("Страница документации", []),
+    "/private": ("Приватная", []),
+}
+
 
 def create_app() -> web.Application:
     """Локальный тестовый сервер: быстрый, медленный и задерживающий ответы."""
@@ -106,6 +131,34 @@ async def run_test_server() -> AsyncIterator[TestServer]:
     await server.start_server()
     try:
         yield server
+    finally:
+        await server.close()
+
+
+@asynccontextmanager
+async def run_day3_server() -> AsyncIterator[tuple[TestServer, dict[str, int]]]:
+    """Локальный сайт для тестов обхода: граф страниц и счётчик запросов."""
+    hits: dict[str, int] = {}
+
+    async def page(request: web.Request) -> web.Response:
+        hits[request.path] = hits.get(request.path, 0) + 1
+        data = DAY3_PAGES.get(request.path)
+        if data is None:
+            raise web.HTTPNotFound()
+        title, links = data
+        anchors = "".join(f'<a href="{href}">{href}</a>' for href in links)
+        html = (
+            f"<html><head><title>{title}</title></head>"
+            f"<body><h1>{title}</h1>{anchors}</body></html>"
+        )
+        return web.Response(text=html, content_type="text/html")
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", page)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        yield server, hits
     finally:
         await server.close()
 
@@ -397,6 +450,224 @@ def test_day2_fetch_and_parse_failed_load() -> None:
     asyncio.run(scenario())
 
 
+def test_day3_queue_priority_and_stats() -> None:
+    """Очередь: меньший priority раньше, дубликаты не добавляются."""
+
+    async def scenario() -> None:
+        queue = CrawlerQueue()
+        assert queue.add_url("https://example.com/low", priority=2, depth=1) is True
+        assert queue.add_url("https://example.com/high", priority=0) is True
+        assert queue.add_url("https://example.com/mid", priority=1) is True
+        assert queue.add_url("https://example.com/high", priority=-1) is False
+
+        assert queue.get_stats() == {
+            "total": 3,
+            "queued": 3,
+            "in_progress": 0,
+            "processed": 0,
+            "failed": 0,
+        }
+        assert await queue.get_next() == "https://example.com/high"
+        queue.mark_processed("https://example.com/high")
+        assert await queue.get_next() == "https://example.com/mid"
+        queue.mark_failed("https://example.com/mid", "timeout")
+        assert await queue.get_next() == "https://example.com/low"
+        queue.mark_processed("https://example.com/low")
+        assert await queue.get_next() is None
+
+        assert queue.get_stats() == {
+            "total": 3,
+            "queued": 0,
+            "in_progress": 0,
+            "processed": 2,
+            "failed": 1,
+        }
+        assert queue.depths["https://example.com/low"] == 1
+
+    asyncio.run(scenario())
+
+
+def test_day3_semaphore_manager_limits() -> None:
+    """Семафоры ограничивают домен и глобальную конкурентность."""
+
+    async def scenario() -> None:
+        async def measure(manager: SemaphoreManager, urls: list[str]) -> int:
+            active = 0
+            peak = 0
+
+            async def worker(url: str) -> None:
+                nonlocal active, peak
+                async with manager.limit(url):
+                    active += 1
+                    peak = max(peak, active)
+                    await asyncio.sleep(0.03)
+                    active -= 1
+
+            await asyncio.gather(*(worker(url) for url in urls))
+            assert manager.active_tasks == 0
+            return peak
+
+        domain_manager = SemaphoreManager(max_concurrent=10, per_domain_limit=2)
+        assert await measure(domain_manager, ["https://same.example/page"] * 5) == 2
+        assert domain_manager.max_active_tasks == 2
+
+        global_manager = SemaphoreManager(max_concurrent=2, per_domain_limit=10)
+        urls = [
+            "https://a.example/1",
+            "https://a.example/2",
+            "https://b.example/1",
+            "https://b.example/2",
+        ]
+        assert await measure(global_manager, urls) == 2
+        assert global_manager.max_active_tasks == 2
+
+    asyncio.run(scenario())
+
+
+def test_day3_crawl_depth_limit_and_stats() -> None:
+    """max_depth=1: глубже не идём; дубликаты не создают повторных запросов."""
+
+    async def scenario() -> None:
+        async with run_day3_server() as (server, hits):
+            start = str(server.make_url("/"))
+            one = str(server.make_url("/section/one"))
+            two = str(server.make_url("/section/two"))
+            docs_index = str(server.make_url("/docs/index"))
+            private = str(server.make_url("/private"))
+            missing = str(server.make_url("/missing"))
+            child = str(server.make_url("/section/one/child"))
+            external = "https://external.example.org/page"
+
+            crawler = AsyncCrawlerDay3(
+                max_concurrent=3, max_depth=1, per_domain_limit=2
+            )
+            case = unittest.TestCase()
+            with case.assertLogs("crawler_day3", level="INFO") as logs:
+                async with crawler:
+                    results = await crawler.crawl(
+                        [start], max_pages=20, same_domain_only=True
+                    )
+
+        expected_success = {start, one, two, docs_index, private}
+        assert set(results) == expected_success
+        assert set(crawler.processed_urls) == expected_success
+        assert set(crawler.failed_urls) == {missing}
+        assert crawler.failed_urls[missing] != ""
+        assert crawler.visited_urls == expected_success | {missing}
+        assert crawler.url_depths[start] == 0
+        assert crawler.url_depths[one] == 1
+        assert child not in crawler.visited_urls
+        assert external not in crawler.visited_urls
+
+        stats = crawler.queue.get_stats()
+        assert stats["processed"] == 5
+        assert stats["failed"] == 1
+        assert stats["queued"] == 0
+        assert stats["in_progress"] == 0
+
+        assert sum(hits.values()) == 6
+        assert hits["/section/one"] == 1
+        assert any("Прогресс" in line for line in logs.output)
+        assert any("скорость" in line for line in logs.output)
+
+    asyncio.run(scenario())
+
+
+def test_day3_crawl_depth_two_includes_depth_two() -> None:
+    """max_depth=2: страницы глубины 2 обрабатываются, глубина 3 — нет."""
+
+    async def scenario() -> None:
+        async with run_day3_server() as (server, hits):
+            start = str(server.make_url("/"))
+            one = str(server.make_url("/section/one"))
+            two = str(server.make_url("/section/two"))
+            docs_index = str(server.make_url("/docs/index"))
+            private = str(server.make_url("/private"))
+            child = str(server.make_url("/section/one/child"))
+            docs_page = str(server.make_url("/docs/page"))
+            grandchild = str(server.make_url("/section/one/child/grandchild"))
+
+            async with AsyncCrawlerDay3(max_concurrent=3, max_depth=2) as crawler:
+                results = await crawler.crawl(
+                    [start], max_pages=20, same_domain_only=True
+                )
+
+        assert set(results) == {
+            start,
+            one,
+            two,
+            docs_index,
+            private,
+            child,
+            docs_page,
+        }
+        assert crawler.url_depths[child] == 2
+        assert crawler.url_depths[docs_page] == 2
+        assert grandchild not in crawler.visited_urls
+        assert grandchild not in crawler.url_depths
+        assert sum(hits.values()) == 8
+
+    asyncio.run(scenario())
+
+
+def test_day3_crawl_url_filters() -> None:
+    """include_patterns, exclude_patterns и same_domain_only работают."""
+
+    async def scenario() -> None:
+        async with run_day3_server() as (server, _hits):
+            start = str(server.make_url("/"))
+            one = str(server.make_url("/section/one"))
+            two = str(server.make_url("/section/two"))
+            docs_index = str(server.make_url("/docs/index"))
+            docs_page = str(server.make_url("/docs/page"))
+            private = str(server.make_url("/private"))
+
+            async with AsyncCrawlerDay3(max_concurrent=2, max_depth=2) as crawler:
+                results = await crawler.crawl(
+                    [start],
+                    max_pages=20,
+                    same_domain_only=True,
+                    include_patterns=[r"/docs/"],
+                    exclude_patterns=[r"/docs/page$"],
+                )
+            assert set(results) == {start, docs_index}
+            assert docs_page not in crawler.visited_urls
+            assert one not in crawler.visited_urls
+            assert private not in crawler.visited_urls
+
+            async with AsyncCrawlerDay3(max_concurrent=2, max_depth=1) as crawler:
+                results = await crawler.crawl(
+                    [start],
+                    max_pages=20,
+                    same_domain_only=True,
+                    exclude_patterns=[r"/private$", r"/docs/"],
+                )
+            assert set(results) == {start, one, two}
+            assert private not in crawler.visited_urls
+            assert docs_index not in crawler.visited_urls
+
+    asyncio.run(scenario())
+
+
+def test_day3_crawl_max_pages() -> None:
+    """max_pages ограничивает число URL, взятых в обработку."""
+
+    async def scenario() -> None:
+        async with run_day3_server() as (server, hits):
+            start = str(server.make_url("/"))
+            async with AsyncCrawlerDay3(max_concurrent=3, max_depth=2) as crawler:
+                results = await crawler.crawl(
+                    [start], max_pages=2, same_domain_only=True
+                )
+
+        assert len(results) == 2
+        assert len(crawler.visited_urls) == 2
+        assert sum(hits.values()) == 2
+        assert crawler.queue.pending > 0
+
+    asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     test_fetch_url_success()
     test_fetch_url_nonexistent()
@@ -413,4 +684,10 @@ if __name__ == "__main__":
     test_day2_partial_result_on_extractor_error()
     test_day2_fetch_and_parse()
     test_day2_fetch_and_parse_failed_load()
-    print("\nВсе тесты Дней 1–2 пройдены!")
+    test_day3_queue_priority_and_stats()
+    test_day3_semaphore_manager_limits()
+    test_day3_crawl_depth_limit_and_stats()
+    test_day3_crawl_depth_two_includes_depth_two()
+    test_day3_crawl_url_filters()
+    test_day3_crawl_max_pages()
+    print("\nВсе тесты Дней 1–3 пройдены!")

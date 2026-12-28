@@ -1,0 +1,117 @@
+{
+  "http://127.0.0.1:59489/": {
+    "url": "http://127.0.0.1:59489/",
+    "title": "Главная",
+    "text": "Главная /about /docs/ /docs/guide /private /missing https://external.example.org/page /about",
+    "links": [
+      "http://127.0.0.1:59489/about",
+      "http://127.0.0.1:59489/docs/",
+      "http://127.0.0.1:59489/docs/guide",
+      "http://127.0.0.1:59489/private",
+      "http://127.0.0.1:59489/missing",
+      "https://external.example.org/page"
+    ],
+    "metadata": {
+      "title": "Главная",
+      "description": "",
+      "keywords": []
+    },
+    "images": [],
+    "headings": [
+      {
+        "level": 1,
+        "text": "Главная"
+      }
+    ],
+    "tables": [],
+    "lists": []
+  },
+  "http://127.0.0.1:59489/about": {
+    "url": "http://127.0.0.1:59489/about",
+    "title": "О проекте",
+    "text": "О проекте /",
+    "links": [
+      "http://127.0.0.1:59489/"
+    ],
+    "metadata": {
+      "title": "О проекте",
+      "description": "",
+      "keywords": []
+    },
+    "images": [],
+    "headings": [
+      {
+        "level": 1,
+        "text": "О проекте"
+      }
+    ],
+    "tables": [],
+    "lists": []
+  },
+  "http://127.0.0.1:59489/docs/": {
+    "url": "http://127.0.0.1:59489/docs/",
+    "title": "Документация",
+    "text": "Документация /docs/guide",
+    "links": [
+      "http://127.0.0.1:59489/docs/guide"
+    ],
+    "metadata": {
+      "title": "Документация",
+      "description": "",
+      "keywords": []
+    },
+    "images": [],
+    "headings": [
+      {
+        "level": 1,
+        "text": "Документация"
+      }
+    ],
+    "tables": [],
+    "lists": []
+  },
+  "http://127.0.0.1:59489/docs/guide": {
+    "url": "http://127.0.0.1:59489/docs/guide",
+    "title": "Руководство",
+    "text": "Руководство /docs/guide/deep",
+    "links": [
+      "http://127.0.0.1:59489/docs/guide/deep"
+    ],
+    "metadata": {
+      "title": "Руководство",
+      "description": "",
+      "keywords": []
+    },
+    "images": [],
+    "headings": [
+      {
+        "level": 1,
+        "text": "Руководство"
+      }
+    ],
+    "tables": [],
+    "lists": []
+  },
+  "http://127.0.0.1:59489/docs/guide/deep": {
+    "url": "http://127.0.0.1:59489/docs/guide/deep",
+    "title": "Глубокий раздел",
+    "text": "Глубокий раздел /docs/guide/deep/deeper",
+    "links": [
+      "http://127.0.0.1:59489/docs/guide/deep/deeper"
+    ],
+    "metadata": {
+      "title": "Глубокий раздел",
+      "description": "",
+      "keywords": []
+    },
+    "images": [],
+    "headings": [
+      {
+        "level": 1,
+        "text": "Глубокий раздел"
+      }
+    ],
+    "tables": [],
+    "lists": []
+  }
+}
