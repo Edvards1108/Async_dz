@@ -29,6 +29,13 @@
   - `RobotsParser`: загрузка, разбор и кэширование `robots.txt`, `Disallow`, `Allow`, `Crawl-delay`;
   - `min_delay`, `jitter`, экспоненциальный backoff и настраиваемый User-Agent;
   - мониторинг скорости, средней задержки и заблокированных robots.txt URL.
+- День 5 — классификация ошибок и автоматические повторы:
+  - иерархия `CrawlerError`: `TransientError`, `PermanentError`, `NetworkError`, `ParseError`;
+  - `RetryStrategy`: экспоненциальный backoff, `retry_on`, лимиты и backoff по типам, учёт `Retry-After`;
+  - классификация 429/500/503, 401/403/404, таймаутов, сетевых и ошибок парсинга;
+  - увеличение таймаутов по попыткам, статистика ошибок и журнал попыток;
+  - опциональный `CircuitBreaker` по доменам;
+  - `demo_day5()` и отчёт `data/day5_error_report.json`.
 
 ## Структура проекта
 
@@ -39,7 +46,8 @@ Async_dz/
 ├── docs/
 │   └── algorithm.md
 ├── data/
-│   └── day3_results.json
+│   ├── day3_results.json
+│   └── day5_error_report.json
 ├── src/
 │   ├── main.py
 │   ├── utils.py
@@ -47,7 +55,8 @@ Async_dz/
 │   ├── crawler_day1.py
 │   ├── crawler_day2.py
 │   ├── crawler_day3.py
-│   └── crawler_day4.py
+│   ├── crawler_day4.py
+│   └── crawler_day5.py
 └── tests/
     └── test_main.py
 ```
@@ -56,13 +65,15 @@ Async_dz/
 - `src/crawler_day2.py` — День 2: `HTMLParser` и расширенный `AsyncCrawler` с `fetch_and_parse`.
 - `src/crawler_day3.py` — День 3: `CrawlerQueue`, `SemaphoreManager` и расширенный `AsyncCrawler` с `crawl`.
 - `src/crawler_day4.py` — День 4: `RateLimiter`, `RobotsParser` и `AsyncCrawler` с robots.txt и задержками.
-- `src/main.py` — демонстрации Дней 1–4.
+- `src/crawler_day5.py` — День 5: ошибки, `RetryStrategy`, повторы, backoff и `CircuitBreaker`.
+- `src/main.py` — демонстрации Дней 1–5.
 - `src/utils.py` — настройка логирования.
 - `src/models.py` — общие модели данных (пока не используется).
-- `tests/test_main.py` — тесты Дней 1–4.
+- `tests/test_main.py` — тесты Дней 1–5.
 - `docs/algorithm.md` — описание архитектуры и алгоритма.
 - `data/day3_results.json` — результат запуска `demo_day3()`.
-- Следующие дни будут добавляться файлами `src/crawler_day5.py`, ... и импортировать предыдущие.
+- `data/day5_error_report.json` — отчёт об ошибках и повторах из `demo_day5()`.
+- Следующие дни будут добавляться файлами `src/crawler_day6.py`, ... и импортировать предыдущие.
 
 ## Запуск и проверка
 
@@ -73,9 +84,9 @@ python -m pip install -r requirements.txt
 python -B src/main.py
 ```
 
-`python -B src/main.py` запускает `demo_day1()`, `demo_day2()`, `demo_day3()` и
-`demo_day4()`: загрузку, парсинг, обход локального сайта, robots.txt, rate
-limiting, задержки и статистику.
+`python -B src/main.py` запускает `demo_day1()`, `demo_day2()`, `demo_day3()`,
+`demo_day4()` и `demo_day5()`: загрузку, парсинг, обход, robots.txt, rate
+limiting, классификацию ошибок, повторы и статистику.
 
 Тесты:
 
@@ -184,9 +195,43 @@ python -m pytest -q
 - `get_speed_stats()` — `requests`, `current_rps`, `avg_delay_seconds`, `total_wait_seconds`, `blocked_by_robots`;
 - `demo_day4()` обходит локальный сайт с `respect_robots=True`, `requests_per_second=2.0`, `min_delay=0.5`, `user_agent="MyBot/1.0"` и печатает статистику и заблокированные URL.
 
+### День 5. Ошибки, повторы и backoff
+Файл: `src/crawler_day5.py`
+
+Иерархия ошибок:
+
+- `CrawlerError(message, *, url=None, status=None, retry_after=None)` — базовая ошибка;
+- `TransientError` — временные ошибки: таймауты, 408/425, 429, 500/502/503/504;
+- `PermanentError` — 401/403/404 и остальные 4xx (повтор не выполняется);
+- `NetworkError` — DNS, connection refused и другие сетевые ошибки;
+- `ParseError` — ошибка `parse_html` или пустой результат разбора;
+- `CircuitOpenError` — домен временно заблокирован `CircuitBreaker` (не повторяется).
+
+- `classify_http_status(status, url, retry_after=None)` — преобразовать статус в `CrawlerError`;
+- `parse_retry_after(value)` — разобрать `Retry-After` в секундах или HTTP-дате.
+
+`RetryStrategy(max_retries=3, backoff_factor=2.0, retry_on=None, *, base_delay=1.0, max_retries_by_type=None, backoff_by_type=None, sleep_func=None)`:
+
+- `async execute_with_retry(coro, *args, **kwargs)` — вызвать `coro(*args, **kwargs)`; по умолчанию повторяются только `TransientError` и `NetworkError`;
+- задержка перед повтором: `base_delay * factor ** attempt`, где `attempt` — номер повтора этого типа ошибки; для ошибок с `retry_after` (429, 500/503 и др.) задержка не меньше `Retry-After`;
+- `max_retries_by_type` / `backoff_by_type` — свои лимит и коэффициент для класса ошибки; общий `max_retries` остаётся верхним пределом;
+- `get_stats()` — `total_attempts`, `total_retries`, `total_errors`, `errors_by_type`, `successful_retries` (число операций, восстановленных после повтора), `average_retry_delay_seconds` (среднее запланированных backoff-задержек), `retry_delays_seconds`, `permanent_failed_urls` (все окончательно неудачные URL), `permanent_error_urls` (только `PermanentError`), `exhausted_urls`, `circuit_open_urls`;
+- `error_log` / `get_error_log()` — попытки с URL, типом, статусом, номером, задержкой и итогом; `reset_stats()`.
+
+Расширение `AsyncCrawler` Дня 4:
+
+- `fetch_url(url)` выполняет **одну** попытку и при ошибке бросает классифицированный `CrawlerError`; для повторов используйте `retry_strategy.execute_with_retry(crawler.fetch_url, url)`; не оборачивайте в `execute_with_retry` `fetch_and_parse`/`crawl` — они уже используют `retry_strategy` (иначе повторы вложатся);
+- `fetch_and_parse(url)` автоматически повторяет загрузку и парсинг через `retry_strategy`; `fetch_urls(urls)` — повторяет и пропускает неудачные; `crawl(...)` продолжает обход после ошибок и ведёт статистику;
+- параметры: `retry_strategy=None`, `circuit_breaker=None`, `total_timeout=30.0`, `timeout_multiplier=1.5`; `connect_timeout`/`read_timeout` из Дня 1;
+- `get_timeout_for_attempt(attempt)` — `connect`, `sock_read`, `total` растут в `timeout_multiplier ** attempt` раз; номер попытки передаётся в `fetch_url` через `ContextVar`;
+- `last_errors` — последние ошибки по URL; `get_error_stats()`, `get_error_report()`, `permanent_failed_urls`;
+- `CircuitBreaker(failure_threshold=3, recovery_timeout=30.0, clock=None)` — опциональный breaker: `allow_request(domain)`, `record_success`, `record_failure`, `release_probe`, состояния `closed` / `open` / `half-open`; передаётся в `AsyncCrawler(circuit_breaker=...)`. Открытый breaker даёт `CircuitOpenError` без HTTP-запроса; успешная загрузка URL убирает его из списков окончательных ошибок.
+- `demo_day5()` поднимает локальный сайт с 503→успех, 429, 500, 404/403 и таймаутом, печатает статистику и сохраняет `data/day5_error_report.json`.
+
 ## Примечания
 
 - `requirements.txt` содержит `aiohttp`, `aiofiles` (по заданию), `beautifulsoup4`, `lxml` (парсинг, День 2), `certifi` (CA-сертификаты для HTTPS) и `pytest` (запуск тестов).
 - `docs/algorithm.md` описывает архитектуру и алгоритм по дням.
 - День 3 не добавляет новых зависимостей; `data/day3_results.json` создаётся при запуске `demo_day3()`.
 - День 4 не добавляет новых зависимостей: используются `urllib.robotparser`, `random`, `time` и уже установленный `aiohttp`.
+- День 5 не добавляет новых зависимостей: используются стандартные `contextvars`, `datetime`, `email.utils` и уже установленный `aiohttp`; `data/day5_error_report.json` создаётся при запуске `demo_day5()`.

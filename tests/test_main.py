@@ -1,4 +1,4 @@
-"""Тесты Дней 1–4: HTTP-клиент, парсинг, обход сайта и robots.txt."""
+"""Тесты Дней 1–5: HTTP-клиент, парсинг, обход, robots.txt и повторы."""
 
 from __future__ import annotations
 
@@ -7,8 +7,10 @@ import socket
 import sys
 import time
 import unittest
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,18 @@ from crawler_day3 import AsyncCrawler as AsyncCrawlerDay3
 from crawler_day3 import CrawlerQueue, SemaphoreManager
 from crawler_day4 import AsyncCrawler as AsyncCrawlerDay4
 from crawler_day4 import RateLimiter, RobotsParser
+from crawler_day5 import AsyncCrawler as AsyncCrawlerDay5
+from crawler_day5 import (
+    CircuitBreaker,
+    CircuitOpenError,
+    NetworkError,
+    ParseError,
+    PermanentError,
+    RetryStrategy,
+    TransientError,
+    classify_http_status,
+    parse_retry_after,
+)
 
 
 PAGE_URL = "https://example.com/page"
@@ -937,6 +951,877 @@ def test_day4_backoff_on_error() -> None:
     asyncio.run(scenario())
 
 
+DAY5_OK_HTML = (
+    "<html><head><title>OK</title></head>"
+    "<body><h1>OK</h1><p>ok</p></body></html>"
+)
+
+
+@asynccontextmanager
+async def run_day5_server() -> AsyncIterator[tuple[TestServer, dict[str, Any]]]:
+    """Локальный сайт с разными HTTP-ошибками для тестов Дня 5."""
+    state: dict[str, Any] = {"hits": {}}
+
+    async def page(request: web.Request) -> web.Response:
+        path = request.path
+        hits = state["hits"]
+        hits[path] = hits.get(path, 0) + 1
+        count = hits[path]
+
+        if path == "/ok":
+            return web.Response(text=DAY5_OK_HTML, content_type="text/html")
+        if path == "/flaky":
+            if count <= 2:
+                return web.Response(status=503, text="Service Unavailable")
+            return web.Response(text=DAY5_OK_HTML, content_type="text/html")
+        if path == "/rate-limited":
+            if count == 1:
+                return web.Response(
+                    status=429,
+                    headers={"Retry-After": "0.03"},
+                    text="Too Many Requests",
+                )
+            return web.Response(text=DAY5_OK_HTML, content_type="text/html")
+        if path == "/slow":
+            if count == 1:
+                await asyncio.sleep(0.25)
+            return web.Response(text=DAY5_OK_HTML, content_type="text/html")
+        if path == "/server-error":
+            return web.Response(status=500, text="Internal Server Error")
+        if path == "/forbidden":
+            return web.Response(status=403, text="Forbidden")
+        if path == "/empty":
+            return web.Response(text="", content_type="text/html")
+        if path == "/crawl-root":
+            links = ["/ok", "/flaky", "/not-found", "/forbidden", "/server-error"]
+            anchors = "".join(f'<a href="{link}">{link}</a>' for link in links)
+            html = (
+                "<html><head><title>Корень</title></head>"
+                f"<body>{anchors}</body></html>"
+            )
+            return web.Response(text=html, content_type="text/html")
+        if path == "/not-found":
+            raise web.HTTPNotFound()
+        raise web.HTTPNotFound()
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", page)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        yield server, state
+    finally:
+        await server.close()
+
+
+async def _expect_error(
+    awaitable: Awaitable[Any], error_type: type[BaseException]
+) -> Any:
+    try:
+        await awaitable
+    except error_type as exc:
+        return exc
+    raise AssertionError(f"Ожидалась ошибка {error_type.__name__}")
+
+
+def test_day5_error_classification() -> None:
+    """HTTP-статусы и Retry-After классифицируются правильно."""
+    for status in (429, 500, 502, 503, 504):
+        error = classify_http_status(status, PAGE_URL)
+        assert isinstance(error, TransientError), status
+        assert error.url == PAGE_URL
+        assert error.status == status
+
+    for status in (401, 403, 404):
+        error = classify_http_status(status, PAGE_URL)
+        assert isinstance(error, PermanentError), status
+        assert error.status == status
+
+    rate_limited = classify_http_status(429, PAGE_URL, retry_after=1.5)
+    assert isinstance(rate_limited, TransientError)
+    assert rate_limited.retry_after == 1.5
+
+    assert parse_retry_after("2.5") == 2.5
+    assert parse_retry_after("0") == 0.0
+    assert parse_retry_after("not-a-number") is None
+    assert parse_retry_after(None) is None
+    for invalid in ("inf", "Infinity", "1e309", "-inf", "nan"):
+        assert parse_retry_after(invalid) is None
+    future = format_datetime(
+        datetime.now(timezone.utc) + timedelta(seconds=30), usegmt=True
+    )
+    parsed_date = parse_retry_after(future)
+    assert parsed_date is not None
+    assert 25 <= parsed_date <= 32
+
+    transient_503 = classify_http_status(503, PAGE_URL, retry_after=1.25)
+    assert transient_503.retry_after == 1.25
+    strategy = RetryStrategy(base_delay=0.1, backoff_factor=2.0)
+    assert strategy.get_backoff_delay(0, transient_503) == 1.25
+    assert strategy.get_backoff_delay(1, transient_503) == 1.25
+
+
+def test_day5_retry_strategy_backoff_and_success() -> None:
+    """Повтор TransientError, экспоненциальный backoff и успех."""
+
+    async def scenario() -> None:
+        delays: list[float] = []
+        calls = 0
+
+        async def fake_sleep(delay: float) -> None:
+            delays.append(delay)
+
+        strategy = RetryStrategy(
+            max_retries=3,
+            backoff_factor=2.0,
+            retry_on=[TransientError, NetworkError],
+            base_delay=0.1,
+            sleep_func=fake_sleep,
+        )
+
+        async def operation(url: str) -> str:
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                raise TransientError("503", url=url, status=503)
+            return "ok"
+
+        result = await strategy.execute_with_retry(operation, PAGE_URL)
+
+        assert result == "ok"
+        assert calls == 3
+        assert [round(delay, 6) for delay in delays] == [0.1, 0.2]
+
+        stats = strategy.get_stats()
+        assert stats["errors_by_type"] == {"TransientError": 2}
+        assert stats["successful_retries"] == 1
+        assert stats["total_attempts"] == 3
+        assert stats["total_retries"] == 2
+        assert round(stats["average_retry_delay_seconds"], 6) == 0.15
+        assert stats["permanent_failed_urls"] == []
+        assert len(strategy.error_log) == 2
+        assert strategy.error_log[0]["url"] == PAGE_URL
+        assert strategy.error_log[0]["attempt"] == 1
+        assert round(strategy.error_log[0]["next_delay_seconds"], 6) == 0.1
+        assert strategy.error_log[0]["outcome"] == "retry"
+
+    asyncio.run(scenario())
+
+
+def test_day5_retry_strategy_exhausted() -> None:
+    """После исчерпания повторов исключение пробрасывается и попадает в статистику."""
+
+    async def scenario() -> None:
+        delays: list[float] = []
+        calls = 0
+
+        async def fake_sleep(delay: float) -> None:
+            delays.append(delay)
+
+        strategy = RetryStrategy(
+            max_retries=2,
+            backoff_factor=3.0,
+            base_delay=0.05,
+            sleep_func=fake_sleep,
+        )
+
+        async def operation(url: str) -> str:
+            nonlocal calls
+            calls += 1
+            raise TransientError("503", url=url, status=503)
+
+        error = await _expect_error(
+            strategy.execute_with_retry(operation, PAGE_URL), TransientError
+        )
+
+        assert error.status == 503
+        assert calls == 3
+        assert [round(delay, 6) for delay in delays] == [0.05, 0.15]
+
+        stats = strategy.get_stats()
+        assert stats["errors_by_type"] == {"TransientError": 3}
+        assert stats["total_retries"] == 2
+        assert stats["successful_retries"] == 0
+        assert stats["exhausted_urls"] == [PAGE_URL]
+        assert stats["permanent_failed_urls"] == [PAGE_URL]
+        assert stats["permanent_error_urls"] == []
+        assert strategy.error_log[-1]["will_retry"] is False
+        assert strategy.error_log[-1]["outcome"] == "failed"
+
+    asyncio.run(scenario())
+
+
+def test_day5_retry_strategy_permanent_and_parse_not_retried() -> None:
+    """PermanentError и ParseError по умолчанию не повторяются."""
+
+    async def scenario() -> None:
+        async def fake_sleep(delay: float) -> None:
+            raise AssertionError("sleep не должен вызываться для неповторяемых ошибок")
+
+        for error in (
+            PermanentError("404", url=PAGE_URL, status=404),
+            ParseError("Некорректный HTML", url=PAGE_URL),
+        ):
+            calls = 0
+            strategy = RetryStrategy(
+                max_retries=3, base_delay=0.1, sleep_func=fake_sleep
+            )
+
+            async def operation(url: str) -> str:
+                nonlocal calls
+                calls += 1
+                raise error
+
+            caught = await _expect_error(
+                strategy.execute_with_retry(operation, PAGE_URL), type(error)
+            )
+            assert caught is error
+            assert calls == 1
+            assert strategy.total_retries == 0
+
+            stats = strategy.get_stats()
+            assert stats["errors_by_type"] == {type(error).__name__: 1}
+            assert stats["permanent_failed_urls"] == [PAGE_URL]
+            if isinstance(error, PermanentError):
+                assert stats["permanent_error_urls"] == [PAGE_URL]
+            else:
+                assert stats["permanent_error_urls"] == []
+            assert stats["exhausted_urls"] == []
+
+    asyncio.run(scenario())
+
+
+def test_day5_retry_strategy_per_type_policies() -> None:
+    """Свой лимит и backoff для типа; retry_on ограничивает повторяемые типы."""
+
+    async def scenario() -> None:
+        delays: list[float] = []
+        calls = 0
+
+        async def fake_sleep(delay: float) -> None:
+            delays.append(delay)
+
+        strategy = RetryStrategy(
+            max_retries=3,
+            backoff_factor=2.0,
+            base_delay=0.1,
+            max_retries_by_type={NetworkError: 1},
+            backoff_by_type={NetworkError: 3.0},
+            sleep_func=fake_sleep,
+        )
+
+        async def operation(url: str) -> str:
+            nonlocal calls
+            calls += 1
+            raise NetworkError("DNS", url=url)
+
+        await _expect_error(
+            strategy.execute_with_retry(operation, PAGE_URL), NetworkError
+        )
+
+        assert calls == 2
+        assert [round(delay, 6) for delay in delays] == [0.1]
+        assert round(strategy.get_backoff_delay(1, TransientError("x")), 6) == 0.2
+        assert round(strategy.get_backoff_delay(1, NetworkError("x")), 6) == 0.3
+
+        calls = 0
+        narrow_strategy = RetryStrategy(
+            max_retries=3, retry_on=[NetworkError], sleep_func=fake_sleep
+        )
+
+        async def transient_operation(url: str) -> str:
+            nonlocal calls
+            calls += 1
+            raise TransientError("503", url=url, status=503)
+
+        await _expect_error(
+            narrow_strategy.execute_with_retry(transient_operation, PAGE_URL),
+            TransientError,
+        )
+        assert calls == 1
+
+        mixed_delays: list[float] = []
+        mixed_calls = 0
+
+        async def mixed_sleep(delay: float) -> None:
+            mixed_delays.append(delay)
+
+        mixed = RetryStrategy(
+            max_retries=3,
+            backoff_factor=2.0,
+            base_delay=0.1,
+            max_retries_by_type={NetworkError: 1},
+            sleep_func=mixed_sleep,
+        )
+
+        async def mixed_operation(url: str) -> str:
+            nonlocal mixed_calls
+            mixed_calls += 1
+            if mixed_calls == 1:
+                raise TransientError("503", url=url, status=503)
+            if mixed_calls == 2:
+                raise NetworkError("DNS", url=url)
+            return "ok"
+
+        result = await mixed.execute_with_retry(mixed_operation, PAGE_URL)
+        assert result == "ok"
+        assert mixed_calls == 3
+        assert [round(delay, 6) for delay in mixed_delays] == [0.1, 0.1]
+        mixed_stats = mixed.get_stats()
+        assert mixed_stats["errors_by_type"] == {
+            "TransientError": 1,
+            "NetworkError": 1,
+        }
+        assert mixed_stats["successful_retries"] == 1
+        assert mixed_stats["total_retries"] == 2
+
+    asyncio.run(scenario())
+
+
+def test_day5_retry_strategy_cancel_during_backoff() -> None:
+    """Отмена во время backoff не считается состоявшимся повтором."""
+
+    async def scenario() -> None:
+        sleep_started = asyncio.Event()
+
+        async def endless_sleep(delay: float) -> None:
+            sleep_started.set()
+            await asyncio.sleep(10)
+
+        strategy = RetryStrategy(
+            max_retries=2, base_delay=10.0, sleep_func=endless_sleep
+        )
+
+        async def operation(url: str) -> str:
+            raise TransientError("timeout", url=url)
+
+        task = asyncio.create_task(
+            strategy.execute_with_retry(operation, PAGE_URL)
+        )
+        await sleep_started.wait()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("Ожидался CancelledError")
+
+        assert strategy.total_attempts == 1
+        assert strategy.total_retries == 0
+        assert strategy.retry_delays == []
+        assert strategy.error_log[-1]["outcome"] == "cancelled"
+        assert strategy.error_log[-1]["will_retry"] is False
+
+    asyncio.run(scenario())
+
+
+def test_day5_crawler_retries_503_and_429() -> None:
+    """503 и 429 повторяются; 429 учитывает Retry-After."""
+
+    async def scenario() -> None:
+        async with run_day5_server() as (server, state):
+            base = str(server.make_url("/"))
+            delays: list[float] = []
+
+            async def fake_sleep(delay: float) -> None:
+                delays.append(delay)
+
+            strategy = RetryStrategy(
+                max_retries=3,
+                backoff_factor=2.0,
+                base_delay=0.01,
+                sleep_func=fake_sleep,
+            )
+            async with AsyncCrawlerDay5(
+                max_concurrent=2,
+                requests_per_second=1000.0,
+                respect_robots=False,
+                retry_strategy=strategy,
+            ) as crawler:
+                html = await strategy.execute_with_retry(
+                    crawler.fetch_url, base + "flaky"
+                )
+                assert "OK" in html
+                assert state["hits"]["/flaky"] == 3
+
+                html = await strategy.execute_with_retry(
+                    crawler.fetch_url, base + "rate-limited"
+                )
+                assert "OK" in html
+                assert state["hits"]["/rate-limited"] == 2
+
+            assert [round(delay, 6) for delay in delays] == [0.01, 0.02, 0.03]
+            stats = crawler.get_error_stats()
+            assert stats["errors_by_type"] == {"TransientError": 3}
+            assert stats["successful_retries"] == 2
+            assert stats["total_retries"] == 3
+            assert round(stats["average_retry_delay_seconds"], 6) == 0.02
+            assert stats["permanent_failed_urls"] == []
+            assert stats["failed_urls"] == {}
+            assert len(strategy.error_log) == 3
+            assert strategy.error_log[-1]["status"] == 429
+            assert round(strategy.error_log[-1]["next_delay_seconds"], 6) == 0.03
+
+    asyncio.run(scenario())
+
+
+def test_day5_crawler_permanent_statuses_not_retried() -> None:
+    """404 и 403 не повторяются и попадают в список постоянных ошибок."""
+
+    async def scenario() -> None:
+        async with run_day5_server() as (server, state):
+            base = str(server.make_url("/"))
+            not_found = base + "not-found"
+            forbidden = base + "forbidden"
+            delays: list[float] = []
+
+            async def fake_sleep(delay: float) -> None:
+                delays.append(delay)
+
+            strategy = RetryStrategy(
+                max_retries=3,
+                backoff_factor=2.0,
+                base_delay=0.01,
+                sleep_func=fake_sleep,
+            )
+            async with AsyncCrawlerDay5(
+                max_concurrent=2,
+                requests_per_second=1000.0,
+                respect_robots=False,
+                retry_strategy=strategy,
+            ) as crawler:
+                not_found_error = await _expect_error(
+                    strategy.execute_with_retry(crawler.fetch_url, not_found),
+                    PermanentError,
+                )
+                forbidden_error = await _expect_error(
+                    strategy.execute_with_retry(crawler.fetch_url, forbidden),
+                    PermanentError,
+                )
+
+            assert not_found_error.status == 404
+            assert forbidden_error.status == 403
+            assert state["hits"]["/not-found"] == 1
+            assert state["hits"]["/forbidden"] == 1
+            assert delays == []
+
+            stats = crawler.get_error_stats()
+            assert stats["errors_by_type"] == {"PermanentError": 2}
+            assert stats["successful_retries"] == 0
+            assert stats["exhausted_urls"] == []
+            assert set(stats["permanent_error_urls"]) == {not_found, forbidden}
+            assert set(stats["permanent_failed_urls"]) == {not_found, forbidden}
+            assert len(strategy.error_log) == 2
+            assert all(record["attempt"] == 1 for record in strategy.error_log)
+            assert all(record["will_retry"] is False for record in strategy.error_log)
+
+    asyncio.run(scenario())
+
+
+def test_day5_crawler_500_exhausts_retries() -> None:
+    """500 повторяется ограниченное число раз и попадает в exhausted URL."""
+
+    async def scenario() -> None:
+        async with run_day5_server() as (server, state):
+            base = str(server.make_url("/"))
+            server_error = base + "server-error"
+            delays: list[float] = []
+
+            async def fake_sleep(delay: float) -> None:
+                delays.append(delay)
+
+            strategy = RetryStrategy(
+                max_retries=2,
+                backoff_factor=2.0,
+                base_delay=0.01,
+                sleep_func=fake_sleep,
+            )
+            async with AsyncCrawlerDay5(
+                max_concurrent=2,
+                requests_per_second=1000.0,
+                respect_robots=False,
+                retry_strategy=strategy,
+            ) as crawler:
+                error = await _expect_error(
+                    strategy.execute_with_retry(crawler.fetch_url, server_error),
+                    TransientError,
+                )
+
+            assert error.status == 500
+            assert state["hits"]["/server-error"] == 3
+            assert [round(delay, 6) for delay in delays] == [0.01, 0.02]
+
+            stats = crawler.get_error_stats()
+            assert stats["errors_by_type"] == {"TransientError": 3}
+            assert stats["successful_retries"] == 0
+            assert stats["exhausted_urls"] == [server_error]
+            assert stats["permanent_failed_urls"] == [server_error]
+            assert stats["permanent_error_urls"] == []
+
+    asyncio.run(scenario())
+
+
+def test_day5_crawler_timeout_retry_and_growth() -> None:
+    """Таймаут классифицируется как transient; таймауты растут по попыткам."""
+
+    async def scenario() -> None:
+        async with run_day5_server() as (server, state):
+            base = str(server.make_url("/"))
+            delays: list[float] = []
+
+            async def fake_sleep(delay: float) -> None:
+                delays.append(delay)
+
+            strategy = RetryStrategy(
+                max_retries=1,
+                backoff_factor=2.0,
+                base_delay=0.01,
+                sleep_func=fake_sleep,
+            )
+            async with AsyncCrawlerDay5(
+                max_concurrent=2,
+                requests_per_second=1000.0,
+                respect_robots=False,
+                retry_strategy=strategy,
+                connect_timeout=0.5,
+                read_timeout=0.05,
+                total_timeout=1.0,
+                timeout_multiplier=1.5,
+            ) as crawler:
+                first_timeout = crawler.get_timeout_for_attempt(0)
+                second_timeout = crawler.get_timeout_for_attempt(1)
+                assert round(first_timeout.connect, 6) == 0.5
+                assert round(first_timeout.sock_read, 6) == 0.05
+                assert round(first_timeout.total, 6) == 1.0
+                assert round(second_timeout.connect, 6) == 0.75
+                assert round(second_timeout.sock_read, 6) == 0.075
+                assert round(second_timeout.total, 6) == 1.5
+
+                html = await strategy.execute_with_retry(
+                    crawler.fetch_url, base + "slow"
+                )
+
+            assert "OK" in html
+            assert state["hits"]["/slow"] == 2
+            assert [round(delay, 6) for delay in delays] == [0.01]
+
+            stats = crawler.get_error_stats()
+            assert stats["errors_by_type"] == {"TransientError": 1}
+            assert stats["successful_retries"] == 1
+            assert stats["total_retries"] == 1
+            assert stats["exhausted_urls"] == []
+            assert stats["permanent_failed_urls"] == []
+            assert strategy.error_log[0]["error_type"] == "TransientError"
+
+    asyncio.run(scenario())
+
+
+def test_day5_crawler_crawl_retries_and_error_stats() -> None:
+    """crawl продолжает обход после ошибок, повторяет 503 и ведёт статистику."""
+
+    async def scenario() -> None:
+        async with run_day5_server() as (server, state):
+            base = str(server.make_url("/"))
+            root = base + "crawl-root"
+            ok = base + "ok"
+            flaky = base + "flaky"
+            not_found = base + "not-found"
+            forbidden = base + "forbidden"
+            server_error = base + "server-error"
+            delays: list[float] = []
+
+            async def fake_sleep(delay: float) -> None:
+                delays.append(delay)
+
+            strategy = RetryStrategy(
+                max_retries=2,
+                backoff_factor=2.0,
+                base_delay=0.01,
+                sleep_func=fake_sleep,
+            )
+            async with AsyncCrawlerDay5(
+                max_concurrent=3,
+                max_depth=1,
+                per_domain_limit=2,
+                requests_per_second=1000.0,
+                retry_strategy=strategy,
+            ) as crawler:
+                results = await crawler.crawl(
+                    [root], max_pages=20, same_domain_only=True
+                )
+
+            assert crawler.retry_strategy is strategy
+            assert set(results) == {root, ok, flaky}
+            assert set(crawler.failed_urls) == {
+                not_found,
+                forbidden,
+                server_error,
+            }
+            assert "PermanentError" in crawler.failed_urls[not_found]
+            assert "PermanentError" in crawler.failed_urls[forbidden]
+            assert "TransientError" in crawler.failed_urls[server_error]
+
+            assert state["hits"]["/crawl-root"] == 1
+            assert state["hits"]["/ok"] == 1
+            assert state["hits"]["/flaky"] == 3
+            assert state["hits"]["/not-found"] == 1
+            assert state["hits"]["/forbidden"] == 1
+            assert state["hits"]["/server-error"] == 3
+            assert sorted(round(delay, 6) for delay in delays) == [
+                0.01,
+                0.01,
+                0.02,
+                0.02,
+            ]
+
+            stats = crawler.get_error_stats()
+            assert stats["errors_by_type"] == {
+                "TransientError": 5,
+                "PermanentError": 2,
+            }
+            assert stats["total_errors"] == 7
+            assert stats["successful_retries"] == 1
+            assert stats["total_retries"] == 4
+            assert round(stats["average_retry_delay_seconds"], 6) == 0.015
+            assert stats["exhausted_urls"] == [server_error]
+            assert set(stats["permanent_error_urls"]) == {not_found, forbidden}
+            assert set(stats["permanent_failed_urls"]) == set(crawler.failed_urls)
+            assert set(crawler.permanent_failed_urls) == set(crawler.failed_urls)
+            assert stats["failed_urls"] == crawler.failed_urls
+            assert stats["blocked_by_robots"] == 0
+            assert len(strategy.error_log) == 7
+
+    asyncio.run(scenario())
+
+
+def test_day5_robots_blocked_not_retried() -> None:
+    """Запрещённый robots URL не запрашивается и не повторяется."""
+
+    async def scenario() -> None:
+        async with run_day4_server() as (server, state):
+            base = str(server.make_url("/"))
+            private = str(server.make_url("/private"))
+            allowed = str(server.make_url("/private/public"))
+            delays: list[float] = []
+
+            async def fake_sleep(delay: float) -> None:
+                delays.append(delay)
+
+            strategy = RetryStrategy(
+                max_retries=2, base_delay=0.01, sleep_func=fake_sleep
+            )
+            async with AsyncCrawlerDay5(
+                max_concurrent=3,
+                max_depth=1,
+                per_domain_limit=2,
+                requests_per_second=1000.0,
+                respect_robots=True,
+                user_agent="TestBot/1.0",
+                retry_strategy=strategy,
+            ) as crawler:
+                results = await crawler.crawl(
+                    [base], max_pages=20, same_domain_only=True
+                )
+
+            assert private in crawler.blocked_urls
+            assert state["hits"].get("/private", 0) == 0
+            assert crawler.failed_urls[private] == "заблокировано robots.txt"
+            assert allowed in results
+            assert private not in results
+            assert state["hits"]["/private/public"] == 1
+            assert state["hits"]["/robots.txt"] == 1
+            assert delays == []
+
+            stats = crawler.get_error_stats()
+            assert stats["blocked_by_robots"] == 1
+            assert stats["errors_by_type"] == {"PermanentError": 1}
+            assert stats["permanent_error_urls"] == [private]
+            assert stats["permanent_failed_urls"] == [private]
+            assert stats["successful_retries"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_day5_parse_error_classified() -> None:
+    """Сбой parse_html превращается в ParseError и не повторяется."""
+
+    class BrokenParser(HTMLParser):
+        async def parse_html(self, html: str, url: str) -> dict[str, Any]:
+            raise ValueError("broken parser")
+
+    async def scenario() -> None:
+        async with run_day5_server() as (server, state):
+            url = str(server.make_url("/ok"))
+            delays: list[float] = []
+
+            async def fake_sleep(delay: float) -> None:
+                delays.append(delay)
+
+            strategy = RetryStrategy(
+                max_retries=2, base_delay=0.01, sleep_func=fake_sleep
+            )
+            async with AsyncCrawlerDay5(
+                max_concurrent=2,
+                requests_per_second=1000.0,
+                parser=BrokenParser(),
+                retry_strategy=strategy,
+            ) as crawler:
+                error = await _expect_error(
+                    crawler.fetch_and_parse(url), ParseError
+                )
+                assert error.url == url
+                assert isinstance(error.__cause__, ValueError)
+
+            assert state["hits"]["/ok"] == 1
+            assert delays == []
+
+            stats = crawler.get_error_stats()
+            assert stats["errors_by_type"] == {"ParseError": 1}
+            assert stats["permanent_failed_urls"] == [url]
+            assert stats["permanent_error_urls"] == []
+            assert stats["exhausted_urls"] == []
+
+    asyncio.run(scenario())
+
+
+def test_day5_network_error_classified() -> None:
+    """Connection refused классифицируется как NetworkError."""
+
+    async def scenario() -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        url = f"http://127.0.0.1:{port}/"
+
+        strategy = RetryStrategy(max_retries=0)
+        async with AsyncCrawlerDay5(
+            max_concurrent=1,
+            # На Windows подключение к закрытому порту может занять ~2 секунды.
+            connect_timeout=3.0,
+            read_timeout=0.5,
+            retry_strategy=strategy,
+        ) as crawler:
+            error = await _expect_error(
+                strategy.execute_with_retry(crawler.fetch_url, url),
+                NetworkError,
+            )
+
+        assert error.url == url
+        assert strategy.errors_by_type == {"NetworkError": 1}
+        assert strategy.exhausted_urls == {url}
+        assert strategy.permanent_error_urls == set()
+        assert strategy.permanent_failed_urls == {url}
+
+    asyncio.run(scenario())
+
+
+def test_day5_circuit_breaker() -> None:
+    """CircuitBreaker: порог, open, half-open проба и восстановление."""
+    now = [100.0]
+    breaker = CircuitBreaker(
+        failure_threshold=2,
+        recovery_timeout=5.0,
+        clock=lambda: now[0],
+    )
+    domain = "example.com"
+
+    assert breaker.get_state(domain) == "closed"
+    assert breaker.allow_request(domain) is True
+
+    breaker.record_failure(domain)
+    assert breaker.get_state(domain) == "closed"
+    assert breaker.allow_request(domain) is True
+
+    breaker.record_failure(domain)
+    assert breaker.get_state(domain) == "open"
+    assert breaker.allow_request(domain) is False
+
+    now[0] += 5.0
+    assert breaker.get_state(domain) == "half-open"
+    assert breaker.allow_request(domain) is True
+    assert breaker.allow_request(domain) is False  # одна пробная попытка
+
+    breaker.record_failure(domain)
+    assert breaker.get_state(domain) == "open"
+
+    now[0] += 5.0
+    assert breaker.allow_request(domain) is True
+    breaker.record_success(domain)
+    assert breaker.get_state(domain) == "closed"
+    assert breaker.allow_request(domain) is True
+
+    breaker.record_failure(domain)
+    breaker.record_failure(domain)
+    breaker.reset()
+    assert breaker.get_state(domain) == "closed"
+
+
+def test_day5_crawler_circuit_breaker_integration() -> None:
+    """CircuitBreaker блокирует домен после порога и восстанавливается."""
+
+    async def scenario() -> None:
+        async with run_day5_server() as (server, state):
+            base = str(server.make_url("/"))
+            domain = base.removeprefix("http://").rstrip("/")
+            now = [100.0]
+            breaker = CircuitBreaker(
+                failure_threshold=2,
+                recovery_timeout=5.0,
+                clock=lambda: now[0],
+            )
+
+            async def fake_sleep(delay: float) -> None:
+                pass
+
+            strategy = RetryStrategy(
+                max_retries=1, base_delay=0.01, sleep_func=fake_sleep
+            )
+            async with AsyncCrawlerDay5(
+                max_concurrent=1,
+                requests_per_second=1000.0,
+                retry_strategy=strategy,
+                circuit_breaker=breaker,
+            ) as crawler:
+                await _expect_error(
+                    strategy.execute_with_retry(
+                        crawler.fetch_url, base + "server-error"
+                    ),
+                    TransientError,
+                )
+                assert state["hits"]["/server-error"] == 2
+                assert breaker.get_state(domain) == "open"
+
+                circuit_error = await _expect_error(
+                    strategy.execute_with_retry(crawler.fetch_url, base + "ok"),
+                    CircuitOpenError,
+                )
+                assert "Circuit breaker" in str(circuit_error)
+                assert state["hits"].get("/ok", 0) == 0
+
+                now[0] += 5.0
+                assert breaker.get_state(domain) == "half-open"
+                html = await strategy.execute_with_retry(
+                    crawler.fetch_url, base + "ok"
+                )
+                assert "OK" in html
+                assert state["hits"]["/ok"] == 1
+                assert breaker.get_state(domain) == "closed"
+
+            stats = crawler.get_error_stats()
+            assert stats["errors_by_type"] == {
+                "TransientError": 2,
+                "CircuitOpenError": 1,
+            }
+            assert stats["exhausted_urls"] == [base + "server-error"]
+            assert stats["permanent_error_urls"] == []
+            assert stats["circuit_open_urls"] == []
+            assert stats["permanent_failed_urls"] == [base + "server-error"]
+
+    asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     test_fetch_url_success()
     test_fetch_url_nonexistent()
@@ -966,4 +1851,20 @@ if __name__ == "__main__":
     test_day4_min_delay_and_user_agent()
     test_day4_user_agent_rotation()
     test_day4_backoff_on_error()
-    print("\nВсе тесты Дней 1–4 пройдены!")
+    test_day5_error_classification()
+    test_day5_retry_strategy_backoff_and_success()
+    test_day5_retry_strategy_exhausted()
+    test_day5_retry_strategy_permanent_and_parse_not_retried()
+    test_day5_retry_strategy_per_type_policies()
+    test_day5_retry_strategy_cancel_during_backoff()
+    test_day5_crawler_retries_503_and_429()
+    test_day5_crawler_permanent_statuses_not_retried()
+    test_day5_crawler_500_exhausts_retries()
+    test_day5_crawler_timeout_retry_and_growth()
+    test_day5_crawler_crawl_retries_and_error_stats()
+    test_day5_robots_blocked_not_retried()
+    test_day5_parse_error_classified()
+    test_day5_network_error_classified()
+    test_day5_circuit_breaker()
+    test_day5_crawler_circuit_breaker_integration()
+    print("\nВсе тесты Дней 1–5 пройдены!")

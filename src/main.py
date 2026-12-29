@@ -1,4 +1,4 @@
-"""Демонстрация Дней 1–4: HTTP-клиент, парсинг, обход и robots.txt.
+"""Демонстрация Дней 1–5: клиент, парсинг, обход, robots.txt и повторы.
 
 Запуск из корня репозитория:
     python -B src/main.py
@@ -18,6 +18,8 @@ from crawler_day1 import AsyncCrawler
 from crawler_day2 import AsyncCrawler as AsyncCrawlerDay2
 from crawler_day3 import AsyncCrawler as AsyncCrawlerDay3
 from crawler_day4 import AsyncCrawler as AsyncCrawlerDay4
+from crawler_day5 import AsyncCrawler as AsyncCrawlerDay5
+from crawler_day5 import NetworkError, RetryStrategy, TransientError
 from utils import setup_logging
 
 DEMO_URLS = [
@@ -305,13 +307,146 @@ async def demo_day4() -> None:
         await runner.cleanup()
 
 
+def _create_day5_demo_app() -> tuple[web.Application, dict[str, int]]:
+    """Локальный сайт с 503, 429, 500, 404, 403 и таймаутом для Дня 5."""
+    hits: dict[str, int] = {}
+    app = web.Application()
+
+    def ok_page(title: str) -> web.Response:
+        html = (
+            f"<html><head><title>{title}</title></head>"
+            f"<body><h1>{title}</h1><p>ok</p></body></html>"
+        )
+        return web.Response(text=html, content_type="text/html")
+
+    async def page(request: web.Request) -> web.Response:
+        path = request.path
+        hits[path] = hits.get(path, 0) + 1
+        count = hits[path]
+
+        if path == "/":
+            links = [
+                "/ok",
+                "/flaky",
+                "/rate-limited",
+                "/server-error",
+                "/not-found",
+                "/forbidden",
+                "/timeout",
+            ]
+            anchors = "".join(f'<a href="{link}">{link}</a>' for link in links)
+            html = (
+                "<html><head><title>Главная</title></head>"
+                f"<body><h1>Главная</h1>{anchors}</body></html>"
+            )
+            return web.Response(text=html, content_type="text/html")
+        if path == "/ok":
+            return ok_page("OK")
+        if path == "/flaky":
+            if count <= 2:
+                return web.Response(status=503, text="Service Unavailable")
+            return ok_page("Повтор после 503")
+        if path == "/rate-limited":
+            if count == 1:
+                return web.Response(
+                    status=429,
+                    headers={"Retry-After": "0.1"},
+                    text="Too Many Requests",
+                )
+            return ok_page("Повтор после 429")
+        if path == "/server-error":
+            return web.Response(status=500, text="Internal Server Error")
+        if path == "/not-found":
+            raise web.HTTPNotFound()
+        if path == "/forbidden":
+            return web.Response(status=403, text="Forbidden")
+        if path == "/timeout":
+            await asyncio.sleep(0.4)
+            return ok_page("Таймаут")
+        raise web.HTTPNotFound()
+
+    app.router.add_get("/{path:.*}", page)
+    return app, hits
+
+
+async def demo_day5() -> None:
+    """День 5: классификация ошибок, повторы, backoff и статистика."""
+    print("\n=== День 5. Ошибки, повторы и backoff ===")
+
+    app, hits = _create_day5_demo_app()
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    host, port = runner.addresses[0]
+    start_url = f"http://{host}:{port}/"
+
+    try:
+        retry_strategy = RetryStrategy(
+            max_retries=3,
+            backoff_factor=2.0,
+            retry_on=[TransientError, NetworkError],
+            base_delay=0.05,
+        )
+        async with AsyncCrawlerDay5(
+            max_concurrent=4,
+            max_depth=1,
+            requests_per_second=50.0,
+            retry_strategy=retry_strategy,
+            connect_timeout=0.5,
+            read_timeout=0.1,
+            total_timeout=1.0,
+            timeout_multiplier=1.5,
+        ) as crawler:
+            results = await crawler.crawl(
+                start_urls=[start_url],
+                max_pages=20,
+                same_domain_only=True,
+            )
+            stats = crawler.get_error_stats()
+            report = crawler.get_error_report()
+            report["pages"] = {
+                url: result["title"] for url, result in results.items()
+            }
+            report["http_requests"] = sum(hits.values())
+
+            print(f"\nОбработано страниц: {len(results)}")
+            for url, result in results.items():
+                print(f"  [OK] {result['title']} — {url}")
+            print(f"Ошибок по типам: {stats['errors_by_type']}")
+            print(f"Всего попыток: {stats['total_attempts']}")
+            print(f"Всего повторов: {stats['total_retries']}")
+            print(f"Успешных повторов: {stats['successful_retries']}")
+            print(
+                "Средняя задержка повтора: "
+                f"{stats['average_retry_delay_seconds']:.3f} с"
+            )
+            print(f"Неудачных URL: {len(stats['permanent_failed_urls'])}")
+            for url in stats["permanent_failed_urls"]:
+                print(f"  [FAILED] {url} — {crawler.failed_urls.get(url, '')}")
+            print(f"HTTP-запросов: {sum(hits.values())}")
+    finally:
+        await runner.cleanup()
+
+    output_path = (
+        Path(__file__).resolve().parents[1] / "data" / "day5_error_report.json"
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    print(f"Отчёт об ошибках сохранён: {output_path}")
+
+
 async def main() -> None:
-    """Настроить логирование и запустить демонстрации Дней 1–4."""
+    """Настроить логирование и запустить демонстрации Дней 1–5."""
     setup_logging()
     await demo_day1()
     await demo_day2()
     await demo_day3()
     await demo_day4()
+    await demo_day5()
 
 
 if __name__ == "__main__":

@@ -12,7 +12,8 @@
 - День 2 (`src/crawler_day2.py`) — `HTMLParser` и расширенный `AsyncCrawler` с `fetch_and_parse`.
 - День 3 (`src/crawler_day3.py`) — `CrawlerQueue`, `SemaphoreManager` и обход сайта через `AsyncCrawler.crawl`.
 - День 4 (`src/crawler_day4.py`) — `RateLimiter`, `RobotsParser`, rate limiting, robots.txt, задержки и backoff.
-- Следующие дни (`src/crawler_day5.py`, ...) импортируют и расширяют предыдущие.
+- День 5 (`src/crawler_day5.py`) — классификация ошибок, `RetryStrategy`, повторы, backoff и `CircuitBreaker`.
+- Следующие дни (`src/crawler_day6.py`, ...) импортируют и расширяют предыдущие.
 - `src/main.py` — общая точка запуска демонстраций.
 - `tests/test_main.py` — тесты по дням.
 - `src/utils.py`, `src/models.py` — общие утилиты и модели данных.
@@ -222,3 +223,118 @@
 `Crawl-delay` и User-Agent-группы, блокировка URL без запроса и запись в
 `blocked_urls`, `min_delay`, отправка и ротация `User-Agent`,
 экспоненциальный backoff после HTTP 500.
+
+## День 5 — классификация ошибок, повторы и backoff
+
+### Компоненты
+
+- `CrawlerError` — базовое исключение с полями `url`, `status`,
+  `retry_after`. Наследники:
+  - `TransientError` — таймауты, 408/425, 429, 500/502/503/504;
+  - `PermanentError` — 401/403/404 и остальные 4xx;
+  - `NetworkError` — DNS, connection refused, обрыв соединения;
+  - `ParseError` — ошибка `parse_html` или пустой результат разбора;
+  - `CircuitOpenError` — домен временно заблокирован `CircuitBreaker`.
+- `classify_http_status(status, url, retry_after=None)` — статус → ошибка;
+  `parse_retry_after(value)` — секунды или HTTP-date → секунды
+  (нечисловые/бесконечные значения → `None`).
+- `RetryStrategy` — вызывает корутинную функцию и повторяет вызовы при
+  разрешённых ошибках. Параметры: `max_retries=3`, `backoff_factor=2.0`,
+  `retry_on=None` (по умолчанию `[TransientError, NetworkError]`),
+  `base_delay=1.0`, `max_retries_by_type`, `backoff_by_type`, `sleep_func`.
+- `AsyncCrawler` Дня 5 — наследник `AsyncCrawler` Дня 4. `fetch_url` —
+  одна классифицирующая попытка; повторы выполняет `retry_strategy` в
+  `fetch_and_parse`, `fetch_urls` и `crawl`. Дополняет таймауты
+  `total_timeout`, `timeout_multiplier`, а также опциональный `CircuitBreaker`.
+- `CircuitBreaker(failure_threshold=3, recovery_timeout=30.0, clock=None)` —
+  счётчик последовательных ошибок по домену и временная блокировка.
+
+### RetryStrategy: алгоритм
+
+1. Проверить `callable(coro)`; запомнить URL из первого строкового аргумента
+   (или из `error.url`), чтобы писать его в лог и статистику.
+2. Вызвать `await coro(*args, **kwargs)`; перед вызовом установить
+   `ContextVar` с номером попытки (с нуля), после вызова — сбросить.
+   Номер попытки нужен `fetch_url` для роста таймаутов.
+3. При исключении: увеличить `errors_by_type[type(exc).__name__]`.
+   - Если исключение не входит в `retry_on` (или это `CircuitOpenError`) —
+     записать финальную ошибку, пополнить `permanent_failed_urls` (и
+     `permanent_error_urls` для `PermanentError`, `circuit_open_urls` для
+     `CircuitOpenError`) и пробросить исключение.
+   - Иначе проверить лимиты: число уже сделанных повторов этого типа
+     меньше `max_retries_by_type` для типа (или общего `max_retries`) и
+     общее число повторов меньше `max_retries`. При исчерпании —
+     `exhausted_urls` и проброс. Счётчик повторов ведётся отдельно для
+     каждого типа ошибки; общий `max_retries` — верхний предел.
+   - Иначе вычислить задержку: `base_delay * factor ** type_attempt`, где
+     `type_attempt` — число уже сделанных повторов этого типа, а `factor` —
+     `backoff_by_type` для типа или `backoff_factor`. Для ошибок с
+     `retry_after` (429, 408/425, 500/503 и др.) итоговая задержка
+     `max(delay, retry_after)`.
+   - Записать попытку в `error_log`, залогировать тип/URL/попытку/задержку,
+     `await sleep_func(delay)` и повторить. После сна увеличить
+     `total_retries`, добавить задержку в `retry_delays`. Если сон отменён
+     (`CancelledError`), запись получает `outcome="cancelled"`, а повтор не
+     засчитывается.
+4. При успехе удалить URL из списков окончательных ошибок; если были
+   ошибки — увеличить `successful_retries` (число восстановленных
+   операций) и вернуть результат. `max_retries` — число повторов после
+   первой попытки, всего попыток не больше `max_retries + 1`.
+5. `get_stats()` возвращает `total_attempts`, `total_retries`,
+   `total_errors`, `errors_by_type`, `successful_retries`,
+   `average_retry_delay_seconds` (среднее по запланированным задержкам
+   повторов), `retry_delays_seconds`, `permanent_failed_urls`,
+   `permanent_error_urls`, `exhausted_urls`, `circuit_open_urls`.
+
+### Интеграция с AsyncCrawler
+
+1. В `AsyncCrawler` Дня 5 конструктор создаёт `retry_strategy` (переданный
+   или `RetryStrategy()`), отключает встроенный retry Дня 4
+   (`max_retries=0`), хранит `last_errors` и опциональный `circuit_breaker`.
+2. `fetch_url(url)` выбирает User-Agent, проверяет robots.txt (при
+   `respect_robots=True`, запрещённый URL → `PermanentError` без запроса),
+   берёт `Crawl-delay`, вызывает `rate_limiter.acquire`, затем
+   `_request_classified` с `aiohttp.ClientTimeout`, построенным из
+   `get_timeout_for_attempt(_current_attempt.get())`.
+3. `_request_classified`: статус ≥ 400 → `classify_http_status`
+   (`Retry-After` читается для 429, 408/425 и 5xx); `TimeoutError` →
+   `TransientError`; `aiohttp.ClientError` → `NetworkError`; пустой HTML →
+   `ParseError`. Порядок `except` важен: `TimeoutError` проверяется до
+   `ClientError`.
+4. `fetch_and_parse(url)` оборачивает «fetch + parse» в
+   `retry_strategy.execute_with_retry`; сбой `parse_html` или пустой
+   результат → `ParseError`. `fetch_urls` повторяет каждый URL и пропускает
+   окончательно неудачные; `crawl` сбрасывает статистику и работает через
+   `fetch_and_parse`, не прерываясь на ошибках отдельных URL. Не оборачивайте
+   `fetch_and_parse`/`crawl` во внешний `execute_with_retry` — повторы
+   вложатся.
+5. `get_timeout_for_attempt(n)`: `connect`, `sock_read`, `total` умножаются
+   на `timeout_multiplier ** n` (по умолчанию 1.5), поэтому повторы получают
+   больше времени. В `total_timeout=None` общий таймаут отключается.
+6. Таймауты попытки передаются в `session.get(timeout=...)`; номер попытки
+   доступен в `fetch_url` через `ContextVar`, поэтому растёт и при внешнем
+   вызове `retry_strategy.execute_with_retry(crawler.fetch_url, url)`.
+7. `CircuitBreaker`: перед запросом `allow_request(domain)`. После порога
+   последовательных `TransientError`/`NetworkError` домен открывается на
+   `recovery_timeout`; по истечении — half-open, разрешается одна проба.
+   Успех (или не-временный ответ, например 404) закрывает breaker, ошибка
+   снова открывает. Если breaker открыт, `fetch_url` бросает
+   `CircuitOpenError` без HTTP-запроса (не повторяется; URL попадает в
+   `circuit_open_urls` и `permanent_failed_urls`). Успешная загрузка URL
+   убирает его из списков окончательных ошибок.
+8. `demo_day5()` поднимает локальный сайт с `/flaky` (2×503 → успех),
+   `/rate-limited` (429 с `Retry-After: 0.1` → успех), `/server-error`
+   (500), `/not-found`, `/forbidden`, `/timeout`, печатает статистику и
+   сохраняет JSON-отчёт `data/day5_error_report.json`.
+
+### Тестирование
+
+Тесты Дня 5: классификация 429/500/503 и 401/403/404, `parse_retry_after`
+(секунды и HTTP-date, отсечение `inf`/`nan`), экспоненциальный backoff и
+успех после повторов, исчерпание лимита, отсутствие повторов для
+`PermanentError` и `ParseError`, свои лимит/backoff по типу и смешанная
+последовательность типов, повторы 503 и 429 с `Retry-After`, 500 с
+ограниченным числом попыток, таймаут как `TransientError` и рост таймаутов,
+`crawl` после ошибок и полная статистика, robots-blocked URL без повторов,
+`ParseError`, `NetworkError`, отмена во время backoff, `CircuitBreaker` и
+его интеграция с краулером.

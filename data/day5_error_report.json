@@ -1,0 +1,232 @@
+{
+  "stats": {
+    "total_attempts": 17,
+    "total_retries": 9,
+    "total_errors": 13,
+    "errors_by_type": {
+      "TransientError": 11,
+      "PermanentError": 2
+    },
+    "successful_retries": 2,
+    "average_retry_delay_seconds": 0.10555555555555557,
+    "total_retry_delay_seconds": 0.9500000000000001,
+    "retry_delays_seconds": [
+      0.05,
+      0.05,
+      0.1,
+      0.1,
+      0.1,
+      0.05,
+      0.2,
+      0.1,
+      0.2
+    ],
+    "permanent_failed_urls": [
+      "http://127.0.0.1:65517/forbidden",
+      "http://127.0.0.1:65517/not-found",
+      "http://127.0.0.1:65517/server-error",
+      "http://127.0.0.1:65517/timeout"
+    ],
+    "permanent_error_urls": [
+      "http://127.0.0.1:65517/forbidden",
+      "http://127.0.0.1:65517/not-found"
+    ],
+    "exhausted_urls": [
+      "http://127.0.0.1:65517/server-error",
+      "http://127.0.0.1:65517/timeout"
+    ],
+    "circuit_open_urls": [],
+    "failed_urls": {
+      "http://127.0.0.1:65517/not-found": "PermanentError: HTTP 404: http://127.0.0.1:65517/not-found",
+      "http://127.0.0.1:65517/forbidden": "PermanentError: HTTP 403: http://127.0.0.1:65517/forbidden",
+      "http://127.0.0.1:65517/server-error": "TransientError: HTTP 500: http://127.0.0.1:65517/server-error",
+      "http://127.0.0.1:65517/timeout": "TransientError: Таймаут при загрузке http://127.0.0.1:65517/timeout: SocketTimeoutError"
+    },
+    "blocked_by_robots": 0
+  },
+  "failed_urls": {
+    "http://127.0.0.1:65517/not-found": "PermanentError: HTTP 404: http://127.0.0.1:65517/not-found",
+    "http://127.0.0.1:65517/forbidden": "PermanentError: HTTP 403: http://127.0.0.1:65517/forbidden",
+    "http://127.0.0.1:65517/server-error": "TransientError: HTTP 500: http://127.0.0.1:65517/server-error",
+    "http://127.0.0.1:65517/timeout": "TransientError: Таймаут при загрузке http://127.0.0.1:65517/timeout: SocketTimeoutError"
+  },
+  "blocked_urls": [],
+  "error_log": [
+    {
+      "url": "http://127.0.0.1:65517/flaky",
+      "error_type": "TransientError",
+      "message": "HTTP 503: http://127.0.0.1:65517/flaky",
+      "status": 503,
+      "attempt": 1,
+      "attempts_for_type": 1,
+      "max_retries_for_type": 3,
+      "retryable": true,
+      "will_retry": true,
+      "next_delay_seconds": 0.05,
+      "outcome": "retry"
+    },
+    {
+      "url": "http://127.0.0.1:65517/rate-limited",
+      "error_type": "TransientError",
+      "message": "HTTP 429 Too Many Requests: http://127.0.0.1:65517/rate-limited",
+      "status": 429,
+      "attempt": 1,
+      "attempts_for_type": 1,
+      "max_retries_for_type": 3,
+      "retryable": true,
+      "will_retry": true,
+      "next_delay_seconds": 0.1,
+      "outcome": "retry"
+    },
+    {
+      "url": "http://127.0.0.1:65517/server-error",
+      "error_type": "TransientError",
+      "message": "HTTP 500: http://127.0.0.1:65517/server-error",
+      "status": 500,
+      "attempt": 1,
+      "attempts_for_type": 1,
+      "max_retries_for_type": 3,
+      "retryable": true,
+      "will_retry": true,
+      "next_delay_seconds": 0.05,
+      "outcome": "retry"
+    },
+    {
+      "url": "http://127.0.0.1:65517/not-found",
+      "error_type": "PermanentError",
+      "message": "HTTP 404: http://127.0.0.1:65517/not-found",
+      "status": 404,
+      "attempt": 1,
+      "attempts_for_type": 1,
+      "max_retries_for_type": 3,
+      "retryable": false,
+      "will_retry": false,
+      "next_delay_seconds": null,
+      "outcome": "failed"
+    },
+    {
+      "url": "http://127.0.0.1:65517/flaky",
+      "error_type": "TransientError",
+      "message": "HTTP 503: http://127.0.0.1:65517/flaky",
+      "status": 503,
+      "attempt": 2,
+      "attempts_for_type": 2,
+      "max_retries_for_type": 3,
+      "retryable": true,
+      "will_retry": true,
+      "next_delay_seconds": 0.1,
+      "outcome": "retry"
+    },
+    {
+      "url": "http://127.0.0.1:65517/forbidden",
+      "error_type": "PermanentError",
+      "message": "HTTP 403: http://127.0.0.1:65517/forbidden",
+      "status": 403,
+      "attempt": 1,
+      "attempts_for_type": 1,
+      "max_retries_for_type": 3,
+      "retryable": false,
+      "will_retry": false,
+      "next_delay_seconds": null,
+      "outcome": "failed"
+    },
+    {
+      "url": "http://127.0.0.1:65517/server-error",
+      "error_type": "TransientError",
+      "message": "HTTP 500: http://127.0.0.1:65517/server-error",
+      "status": 500,
+      "attempt": 2,
+      "attempts_for_type": 2,
+      "max_retries_for_type": 3,
+      "retryable": true,
+      "will_retry": true,
+      "next_delay_seconds": 0.1,
+      "outcome": "retry"
+    },
+    {
+      "url": "http://127.0.0.1:65517/server-error",
+      "error_type": "TransientError",
+      "message": "HTTP 500: http://127.0.0.1:65517/server-error",
+      "status": 500,
+      "attempt": 3,
+      "attempts_for_type": 3,
+      "max_retries_for_type": 3,
+      "retryable": true,
+      "will_retry": true,
+      "next_delay_seconds": 0.2,
+      "outcome": "retry"
+    },
+    {
+      "url": "http://127.0.0.1:65517/timeout",
+      "error_type": "TransientError",
+      "message": "Таймаут при загрузке http://127.0.0.1:65517/timeout: SocketTimeoutError",
+      "status": null,
+      "attempt": 1,
+      "attempts_for_type": 1,
+      "max_retries_for_type": 3,
+      "retryable": true,
+      "will_retry": true,
+      "next_delay_seconds": 0.05,
+      "outcome": "retry"
+    },
+    {
+      "url": "http://127.0.0.1:65517/server-error",
+      "error_type": "TransientError",
+      "message": "HTTP 500: http://127.0.0.1:65517/server-error",
+      "status": 500,
+      "attempt": 4,
+      "attempts_for_type": 4,
+      "max_retries_for_type": 3,
+      "retryable": true,
+      "will_retry": false,
+      "next_delay_seconds": null,
+      "outcome": "failed"
+    },
+    {
+      "url": "http://127.0.0.1:65517/timeout",
+      "error_type": "TransientError",
+      "message": "Таймаут при загрузке http://127.0.0.1:65517/timeout: SocketTimeoutError",
+      "status": null,
+      "attempt": 2,
+      "attempts_for_type": 2,
+      "max_retries_for_type": 3,
+      "retryable": true,
+      "will_retry": true,
+      "next_delay_seconds": 0.1,
+      "outcome": "retry"
+    },
+    {
+      "url": "http://127.0.0.1:65517/timeout",
+      "error_type": "TransientError",
+      "message": "Таймаут при загрузке http://127.0.0.1:65517/timeout: SocketTimeoutError",
+      "status": null,
+      "attempt": 3,
+      "attempts_for_type": 3,
+      "max_retries_for_type": 3,
+      "retryable": true,
+      "will_retry": true,
+      "next_delay_seconds": 0.2,
+      "outcome": "retry"
+    },
+    {
+      "url": "http://127.0.0.1:65517/timeout",
+      "error_type": "TransientError",
+      "message": "Таймаут при загрузке http://127.0.0.1:65517/timeout: SocketTimeoutError",
+      "status": null,
+      "attempt": 4,
+      "attempts_for_type": 4,
+      "max_retries_for_type": 3,
+      "retryable": true,
+      "will_retry": false,
+      "next_delay_seconds": null,
+      "outcome": "failed"
+    }
+  ],
+  "pages": {
+    "http://127.0.0.1:65517/": "Главная",
+    "http://127.0.0.1:65517/ok": "OK",
+    "http://127.0.0.1:65517/rate-limited": "Повтор после 429",
+    "http://127.0.0.1:65517/flaky": "Повтор после 503"
+  },
+  "http_requests": 17
+}
