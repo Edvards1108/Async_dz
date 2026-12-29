@@ -24,6 +24,11 @@
   - `AsyncCrawler.crawl(...)`: обход по очереди с `max_depth`, `max_pages` и фильтрами URL;
   - `visited_urls`, `failed_urls`, `processed_urls`, `url_depths`;
   - прогресс в лог и сохранение результатов в JSON.
+- День 4 — rate limiting и правила вежливости:
+  - `RateLimiter`: лимит запросов в секунду по доменам или глобально;
+  - `RobotsParser`: загрузка, разбор и кэширование `robots.txt`, `Disallow`, `Allow`, `Crawl-delay`;
+  - `min_delay`, `jitter`, экспоненциальный backoff и настраиваемый User-Agent;
+  - мониторинг скорости, средней задержки и заблокированных robots.txt URL.
 
 ## Структура проекта
 
@@ -41,7 +46,8 @@ Async_dz/
 │   ├── models.py
 │   ├── crawler_day1.py
 │   ├── crawler_day2.py
-│   └── crawler_day3.py
+│   ├── crawler_day3.py
+│   └── crawler_day4.py
 └── tests/
     └── test_main.py
 ```
@@ -49,13 +55,14 @@ Async_dz/
 - `src/crawler_day1.py` — День 1: класс `AsyncCrawler`.
 - `src/crawler_day2.py` — День 2: `HTMLParser` и расширенный `AsyncCrawler` с `fetch_and_parse`.
 - `src/crawler_day3.py` — День 3: `CrawlerQueue`, `SemaphoreManager` и расширенный `AsyncCrawler` с `crawl`.
-- `src/main.py` — демонстрации Дней 1–3.
+- `src/crawler_day4.py` — День 4: `RateLimiter`, `RobotsParser` и `AsyncCrawler` с robots.txt и задержками.
+- `src/main.py` — демонстрации Дней 1–4.
 - `src/utils.py` — настройка логирования.
 - `src/models.py` — общие модели данных (пока не используется).
-- `tests/test_main.py` — тесты Дней 1–3.
+- `tests/test_main.py` — тесты Дней 1–4.
 - `docs/algorithm.md` — описание архитектуры и алгоритма.
 - `data/day3_results.json` — результат запуска `demo_day3()`.
-- Следующие дни будут добавляться файлами `src/crawler_day4.py`, ... и импортировать предыдущие.
+- Следующие дни будут добавляться файлами `src/crawler_day5.py`, ... и импортировать предыдущие.
 
 ## Запуск и проверка
 
@@ -66,9 +73,9 @@ python -m pip install -r requirements.txt
 python -B src/main.py
 ```
 
-`python -B src/main.py` запускает `demo_day1()`, `demo_day2()` и `demo_day3()`:
-загрузку, парсинг, обход локального сайта с ограничением глубины, прогресс и
-сохранение результатов в `data/day3_results.json`.
+`python -B src/main.py` запускает `demo_day1()`, `demo_day2()`, `demo_day3()` и
+`demo_day4()`: загрузку, парсинг, обход локального сайта, robots.txt, rate
+limiting, задержки и статистику.
 
 Тесты:
 
@@ -153,8 +160,33 @@ python -m pytest -q
 - Прогресс после каждой пачки: `обработано`, `в очереди`, `ошибок`, `скорость, стр/с`.
 - `demo_day3()` поднимает локальный сайт на `aiohttp.web`, обходит его с `max_depth=2`, `same_domain_only=True`, `exclude_patterns=[r"/private$"]` и сохраняет результат в `data/day3_results.json`.
 
+### День 4. Rate Limiting и robots.txt
+Файл: `src/crawler_day4.py`
+
+`RateLimiter(requests_per_second=1.0, per_domain=True, *, min_delay=0.0, jitter=0.0)`:
+
+- `async acquire(domain=None, *, crawl_delay=0.0)` — дождаться разрешения на запрос; при `per_domain=True` лимит свой у каждого домена, при `per_domain=False` — общий;
+- интервал между стартами: `max(1 / requests_per_second, min_delay, crawl_delay) + random(0, jitter)`;
+- `get_stats()` — `requests`, `current_rps`, `avg_delay_seconds`, `total_wait_seconds`; `reset()`.
+
+`RobotsParser(fetch_func=None, *, user_agent=...)`:
+
+- `async fetch_robots(base_url) -> dict`: загружает `/robots.txt`, парсит `Disallow`/`Allow`, `Sitemap` и `Crawl-delay`; результат кэшируется по домену;
+- `can_fetch(url, user_agent="*") -> bool` — проверка по закэшированным правилам;
+- `get_crawl_delay(user_agent="*", base_url=None) -> float` — `Crawl-delay` для домена (поддерживаются дробные значения; без `base_url` берётся последний загруженный домен).
+
+Расширение `AsyncCrawler`:
+
+- параметры: `requests_per_second=1.0`, `per_domain=True`, `respect_robots=False`, `min_delay=0.0`, `jitter=0.0`, `user_agent=USER_AGENT`, `user_agents=None`, `max_retries=2`, `backoff_base=0.5`;
+- `fetch_url(url)` перед запросом проверяет robots.txt (если `respect_robots=True`), применяет rate limiter и `Crawl-delay`, при ошибке повторяет запрос с задержкой `backoff_base * 2**attempt`;
+- ротация User-Agent: если задан `user_agents`, значения перебираются по кругу; `user_agent`/`user_agents` реально отправляются в заголовке `User-Agent`;
+- `blocked_urls` — URL, запрещённые robots.txt; они не запрашиваются, логируются и получают `failed_urls[url] = "заблокировано robots.txt"`;
+- `get_speed_stats()` — `requests`, `current_rps`, `avg_delay_seconds`, `total_wait_seconds`, `blocked_by_robots`;
+- `demo_day4()` обходит локальный сайт с `respect_robots=True`, `requests_per_second=2.0`, `min_delay=0.5`, `user_agent="MyBot/1.0"` и печатает статистику и заблокированные URL.
+
 ## Примечания
 
 - `requirements.txt` содержит `aiohttp`, `aiofiles` (по заданию), `beautifulsoup4`, `lxml` (парсинг, День 2), `certifi` (CA-сертификаты для HTTPS) и `pytest` (запуск тестов).
 - `docs/algorithm.md` описывает архитектуру и алгоритм по дням.
 - День 3 не добавляет новых зависимостей; `data/day3_results.json` создаётся при запуске `demo_day3()`.
+- День 4 не добавляет новых зависимостей: используются `urllib.robotparser`, `random`, `time` и уже установленный `aiohttp`.

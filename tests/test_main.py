@@ -1,4 +1,4 @@
-"""Тесты Дней 1–3: HTTP-клиент, парсинг HTML и обход сайта."""
+"""Тесты Дней 1–4: HTTP-клиент, парсинг, обход сайта и robots.txt."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import unittest
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -22,6 +23,8 @@ from crawler_day2 import AsyncCrawler as AsyncCrawlerDay2
 from crawler_day2 import HTMLParser
 from crawler_day3 import AsyncCrawler as AsyncCrawlerDay3
 from crawler_day3 import CrawlerQueue, SemaphoreManager
+from crawler_day4 import AsyncCrawler as AsyncCrawlerDay4
+from crawler_day4 import RateLimiter, RobotsParser
 
 
 PAGE_URL = "https://example.com/page"
@@ -159,6 +162,76 @@ async def run_day3_server() -> AsyncIterator[tuple[TestServer, dict[str, int]]]:
     await server.start_server()
     try:
         yield server, hits
+    finally:
+        await server.close()
+
+
+DAY4_ROBOTS = """User-agent: *
+Disallow: /private
+Allow: /private/public
+Crawl-delay: 0.05
+
+User-agent: MyBot
+Disallow: /secret
+Crawl-delay: 0.25
+"""
+
+DAY4_PAGES = {
+    "/": (
+        "Главная",
+        ["/page1", "/page2", "/private", "/private/public", "/page1"],
+    ),
+    "/page1": ("Страница 1", ["/page1/child"]),
+    "/page1/child": ("Дочерняя", []),
+    "/page2": ("Страница 2", []),
+    "/private": ("Приватная", []),
+    "/private/public": ("Публичная", []),
+    "/secret": ("Секрет", []),
+}
+
+
+@asynccontextmanager
+async def run_day4_server() -> AsyncIterator[tuple[TestServer, dict[str, Any]]]:
+    """Сайт для Дня 4: robots.txt, счётчики запросов и User-Agent."""
+    state: dict[str, Any] = {"hits": {}, "agents": {}, "flaky": 0}
+
+    async def page(request: web.Request) -> web.Response:
+        path = request.path
+        state["hits"][path] = state["hits"].get(path, 0) + 1
+        state["agents"].setdefault(path, []).append(
+            request.headers.get("User-Agent", "")
+        )
+
+        if path == "/robots.txt":
+            return web.Response(text=DAY4_ROBOTS, content_type="text/plain")
+
+        if path == "/flaky":
+            state["flaky"] += 1
+            if state["flaky"] == 1:
+                return web.Response(status=500, text="error")
+            return web.Response(
+                text="<html><head><title>OK</title></head><body>ok</body></html>",
+                content_type="text/html",
+            )
+
+        data = DAY4_PAGES.get(path)
+        if data is None:
+            raise web.HTTPNotFound()
+
+        title, links = data
+        anchors = "".join(f'<a href="{href}">{href}</a>' for href in links)
+        html = (
+            f"<html><head><title>{title}</title></head>"
+            f"<body><h1>{title}</h1>{anchors}</body></html>"
+        )
+        return web.Response(text=html, content_type="text/html")
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", page)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        yield server, state
     finally:
         await server.close()
 
@@ -668,6 +741,202 @@ def test_day3_crawl_max_pages() -> None:
     asyncio.run(scenario())
 
 
+def test_day4_rate_limiter_single_domain() -> None:
+    """Один домен: запросы идут не чаще requests_per_second."""
+
+    async def scenario() -> None:
+        limiter = RateLimiter(requests_per_second=10.0)
+        started = time.perf_counter()
+        for _ in range(4):
+            await limiter.acquire("example.com")
+        elapsed = time.perf_counter() - started
+
+        assert elapsed >= 0.27
+        stats = limiter.get_stats()
+        assert stats["requests"] == 4
+        assert stats["avg_delay_seconds"] >= 0.09
+
+    asyncio.run(scenario())
+
+
+def test_day4_rate_limiter_per_domain_and_global() -> None:
+    """Разные домены независимы; per_domain=False включает общий лимит."""
+
+    async def scenario() -> None:
+        per_domain = RateLimiter(requests_per_second=4.0)
+        started = time.perf_counter()
+        await asyncio.gather(
+            per_domain.acquire("a.example"),
+            per_domain.acquire("b.example"),
+        )
+        assert time.perf_counter() - started < 0.2
+
+        global_limiter = RateLimiter(requests_per_second=4.0, per_domain=False)
+        started = time.perf_counter()
+        await asyncio.gather(
+            global_limiter.acquire("a.example"),
+            global_limiter.acquire("b.example"),
+        )
+        assert time.perf_counter() - started >= 0.22
+
+    asyncio.run(scenario())
+
+
+def test_day4_robots_parser() -> None:
+    """robots.txt парсится, учитывает User-Agent и кэшируется по домену."""
+
+    async def scenario() -> None:
+        async with run_day4_server() as (server, state):
+            base = str(server.make_url("/"))
+            robots_url = str(server.make_url("/robots.txt"))
+            parser = RobotsParser()
+
+            info = await parser.fetch_robots(base)
+            assert info["status"] == 200
+            assert info["robots_url"] == robots_url
+
+            assert parser.can_fetch(base, "TestBot/1.0") is True
+            assert parser.can_fetch(base + "private", "TestBot/1.0") is False
+            assert parser.can_fetch(base + "private/public", "TestBot/1.0") is True
+            assert parser.can_fetch(base + "secret", "MyBot/1.0") is False
+
+            assert abs(parser.get_crawl_delay("TestBot/1.0") - 0.05) < 1e-9
+            assert abs(parser.get_crawl_delay("MyBot/1.0") - 0.25) < 1e-9
+            assert abs(parser.get_crawl_delay("*") - 0.05) < 1e-9
+
+            info2 = await parser.fetch_robots(base + "page1")
+            assert info2 is info
+            assert state["hits"]["/robots.txt"] == 1
+
+    asyncio.run(scenario())
+
+
+def test_day4_robots_blocks_url() -> None:
+    """Запрещённый robots URL не запрашивается, логируется и считается."""
+
+    async def scenario() -> None:
+        async with run_day4_server() as (server, state):
+            base = str(server.make_url("/"))
+            private = str(server.make_url("/private"))
+            allowed_public = str(server.make_url("/private/public"))
+            page1 = str(server.make_url("/page1"))
+            page2 = str(server.make_url("/page2"))
+
+            crawler = AsyncCrawlerDay4(
+                max_concurrent=3,
+                max_depth=1,
+                per_domain_limit=2,
+                requests_per_second=50.0,
+                respect_robots=True,
+                user_agent="TestBot/1.0",
+                max_retries=0,
+            )
+            case = unittest.TestCase()
+            with case.assertLogs("crawler_day4", level="WARNING") as logs:
+                async with crawler:
+                    results = await crawler.crawl(
+                        [base], max_pages=20, same_domain_only=True
+                    )
+
+            assert set(results) == {base, page1, page2, allowed_public}
+            assert crawler.blocked_urls == {private}
+            assert crawler.failed_urls.get(private) == "заблокировано robots.txt"
+            assert state["hits"].get("/private", 0) == 0
+            assert state["hits"]["/private/public"] == 1
+            assert state["hits"]["/robots.txt"] == 1
+            assert any(
+                "/private" in line and "robots.txt" in line
+                for line in logs.output
+            )
+
+            stats = crawler.get_speed_stats()
+            assert stats["blocked_by_robots"] == 1
+            assert stats["requests"] == 4
+
+    asyncio.run(scenario())
+
+
+def test_day4_min_delay_and_user_agent() -> None:
+    """min_delay соблюдается, настроенный User-Agent реально отправляется."""
+
+    async def scenario() -> None:
+        async with run_day4_server() as (server, state):
+            page1 = str(server.make_url("/page1"))
+            page2 = str(server.make_url("/page2"))
+
+            async with AsyncCrawlerDay4(
+                max_concurrent=2,
+                requests_per_second=1000.0,
+                min_delay=0.1,
+                respect_robots=False,
+                user_agent="MyBot/1.0",
+                max_retries=0,
+            ) as crawler:
+                started = time.perf_counter()
+                first = await crawler.fetch_url(page1)
+                second = await crawler.fetch_url(page2)
+                elapsed = time.perf_counter() - started
+                stats = crawler.get_speed_stats()
+
+            assert first and second
+            assert elapsed >= 0.09
+            assert stats["avg_delay_seconds"] >= 0.09
+            assert state["agents"]["/page1"] == ["MyBot/1.0"]
+            assert state["agents"]["/page2"] == ["MyBot/1.0"]
+
+    asyncio.run(scenario())
+
+
+def test_day4_user_agent_rotation() -> None:
+    """user_agents используется по очереди."""
+
+    async def scenario() -> None:
+        async with run_day4_server() as (server, state):
+            page1 = str(server.make_url("/page1"))
+            page2 = str(server.make_url("/page2"))
+
+            async with AsyncCrawlerDay4(
+                max_concurrent=2,
+                requests_per_second=1000.0,
+                respect_robots=False,
+                user_agents=["UA-One/1.0", "UA-Two/1.0"],
+                max_retries=0,
+            ) as crawler:
+                await crawler.fetch_url(page1)
+                await crawler.fetch_url(page2)
+
+            assert state["agents"]["/page1"] == ["UA-One/1.0"]
+            assert state["agents"]["/page2"] == ["UA-Two/1.0"]
+
+    asyncio.run(scenario())
+
+
+def test_day4_backoff_on_error() -> None:
+    """После 500 выполняется повтор с экспоненциальной задержкой."""
+
+    async def scenario() -> None:
+        async with run_day4_server() as (server, state):
+            url = str(server.make_url("/flaky"))
+            async with AsyncCrawlerDay4(
+                max_concurrent=1,
+                requests_per_second=1000.0,
+                respect_robots=False,
+                max_retries=2,
+                backoff_base=0.05,
+            ) as crawler:
+                started = time.perf_counter()
+                html = await crawler.fetch_url(url)
+                elapsed = time.perf_counter() - started
+
+            assert "OK" in html
+            assert state["hits"]["/flaky"] == 2
+            assert elapsed >= 0.045
+            assert crawler.backoff_delay(0) == 0.05
+            assert crawler.backoff_delay(1) == 0.1
+
+    asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     test_fetch_url_success()
     test_fetch_url_nonexistent()
@@ -690,4 +959,11 @@ if __name__ == "__main__":
     test_day3_crawl_depth_two_includes_depth_two()
     test_day3_crawl_url_filters()
     test_day3_crawl_max_pages()
-    print("\nВсе тесты Дней 1–3 пройдены!")
+    test_day4_rate_limiter_single_domain()
+    test_day4_rate_limiter_per_domain_and_global()
+    test_day4_robots_parser()
+    test_day4_robots_blocks_url()
+    test_day4_min_delay_and_user_agent()
+    test_day4_user_agent_rotation()
+    test_day4_backoff_on_error()
+    print("\nВсе тесты Дней 1–4 пройдены!")

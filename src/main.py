@@ -1,4 +1,4 @@
-"""Демонстрация Дней 1–3: HTTP-клиент, парсинг HTML и обход сайта.
+"""Демонстрация Дней 1–4: HTTP-клиент, парсинг, обход и robots.txt.
 
 Запуск из корня репозитория:
     python -B src/main.py
@@ -17,6 +17,7 @@ from aiohttp import web
 from crawler_day1 import AsyncCrawler
 from crawler_day2 import AsyncCrawler as AsyncCrawlerDay2
 from crawler_day3 import AsyncCrawler as AsyncCrawlerDay3
+from crawler_day4 import AsyncCrawler as AsyncCrawlerDay4
 from utils import setup_logging
 
 DEMO_URLS = [
@@ -39,6 +40,25 @@ DEMO_DAY2_URLS = [
 ]
 LINKS_PREVIEW = 5
 HEADINGS_PREVIEW = 5
+
+DEMO_DAY4_ROBOTS = """User-agent: *
+Disallow: /private
+Allow: /private/public
+Crawl-delay: 0.2
+"""
+
+DEMO_DAY4_PAGES = {
+    "/": (
+        "Главная",
+        ["/page1", "/docs/", "/private", "/private/public", "/page1"],
+    ),
+    "/page1": ("Страница 1", ["/page1/child"]),
+    "/page1/child": ("Дочерняя страница", []),
+    "/docs/": ("Документация", ["/docs/guide"]),
+    "/docs/guide": ("Руководство", []),
+    "/private": ("Приватная", []),
+    "/private/public": ("Публичная страница", []),
+}
 
 DEMO_DAY3_PAGES = {
     "/": (
@@ -212,12 +232,86 @@ async def demo_day3() -> None:
     print(f"Результаты сохранены: {output_path}")
 
 
+def _create_day4_demo_app() -> web.Application:
+    """Локальный сайт с robots.txt и запрещёнными URL для Дня 4."""
+    app = web.Application()
+
+    async def page(request: web.Request) -> web.Response:
+        path = request.path
+        if path == "/robots.txt":
+            return web.Response(text=DEMO_DAY4_ROBOTS, content_type="text/plain")
+
+        data = DEMO_DAY4_PAGES.get(path)
+        if data is None:
+            raise web.HTTPNotFound()
+
+        title, links = data
+        anchors = "".join(f'<a href="{href}">{href}</a>' for href in links)
+        html = (
+            f"<html><head><title>{title}</title></head>"
+            f"<body><h1>{title}</h1>{anchors}</body></html>"
+        )
+        return web.Response(text=html, content_type="text/html")
+
+    app.router.add_get("/{path:.*}", page)
+    return app
+
+
+async def demo_day4() -> None:
+    """День 4: robots.txt, rate limiting, задержки и статистика."""
+    print("\n=== День 4. Rate limiting и robots.txt ===")
+
+    app = _create_day4_demo_app()
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    host, port = runner.addresses[0]
+    start_url = f"http://{host}:{port}/"
+
+    try:
+        async with AsyncCrawlerDay4(
+            max_concurrent=5,
+            max_depth=2,
+            requests_per_second=2.0,
+            respect_robots=True,
+            min_delay=0.5,
+            user_agent="MyBot/1.0",
+            max_retries=1,
+            backoff_base=0.25,
+        ) as crawler:
+            results = await crawler.crawl(
+                start_urls=[start_url],
+                max_pages=20,
+                same_domain_only=True,
+            )
+            stats = crawler.get_speed_stats()
+            blocked = sorted(crawler.blocked_urls)
+
+            print(f"\nОбработано страниц: {len(results)}")
+            for url, result in results.items():
+                print(f"  [OK] {result['title']} — {url}")
+            print(f"Заблокировано robots.txt: {len(blocked)}")
+            for url in blocked:
+                print(f"  [BLOCKED] {url}")
+            print(f"Запросов: {stats['requests']}")
+            print(f"Текущая скорость: {stats['current_rps']:.2f} req/s")
+            print(
+                "Средняя задержка между запросами: "
+                f"{stats['avg_delay_seconds']:.3f} с"
+            )
+            print(f"Неудачных URL: {len(crawler.failed_urls)}")
+    finally:
+        await runner.cleanup()
+
+
 async def main() -> None:
-    """Настроить логирование и запустить демонстрации Дней 1–3."""
+    """Настроить логирование и запустить демонстрации Дней 1–4."""
     setup_logging()
     await demo_day1()
     await demo_day2()
     await demo_day3()
+    await demo_day4()
 
 
 if __name__ == "__main__":

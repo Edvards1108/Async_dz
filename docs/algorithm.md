@@ -11,7 +11,8 @@
 - День 1 (`src/crawler_day1.py`) — базовый асинхронный HTTP-клиент `AsyncCrawler`.
 - День 2 (`src/crawler_day2.py`) — `HTMLParser` и расширенный `AsyncCrawler` с `fetch_and_parse`.
 - День 3 (`src/crawler_day3.py`) — `CrawlerQueue`, `SemaphoreManager` и обход сайта через `AsyncCrawler.crawl`.
-- Следующие дни (`src/crawler_day4.py`, ...) импортируют и расширяют предыдущие.
+- День 4 (`src/crawler_day4.py`) — `RateLimiter`, `RobotsParser`, rate limiting, robots.txt, задержки и backoff.
+- Следующие дни (`src/crawler_day5.py`, ...) импортируют и расширяют предыдущие.
 - `src/main.py` — общая точка запуска демонстраций.
 - `tests/test_main.py` — тесты по дням.
 - `src/utils.py`, `src/models.py` — общие утилиты и модели данных.
@@ -161,3 +162,63 @@
 Тесты Дня 3: приоритеты и статистика очереди, доменный/глобальный лимиты
 семафоров, ограничение глубины (1 и 2), фильтры, отсутствие повторных
 запросов и дублей, `max_pages`, частичные результаты и прогресс в логе.
+
+## День 4 — Rate Limiting и robots.txt
+
+### Компоненты
+
+- `RateLimiter` — ограничение частоты запросов. При `per_domain=True` у
+  каждого домена свой лимит, при `per_domain=False` — общий. Интервал между
+  стартами запросов: `max(1 / requests_per_second, min_delay, crawl_delay)`
+  плюс случайный `jitter`. Расписание хранится по домену (или общему ключу),
+  ожидание идёт через `asyncio.sleep`; несколько ожидающих задач получают
+  разные слоты.
+- `RobotsParser` — загружает `/robots.txt` для домена, разбирает правила
+  через `urllib.robotparser.RobotFileParser` и кэширует их. Дробные
+  `Crawl-delay` дополнительно разбираются вручную. Поддерживает
+  `Disallow`/`Allow` для конкретного `User-agent` и `*`, `Sitemap`.
+- `AsyncCrawler` (`crawler_day4`) — наследник `AsyncCrawler` Дня 3. Добавляет
+  `RateLimiter`, `RobotsParser`, настраиваемый `User-Agent` и ротацию,
+  `min_delay`, `jitter`, экспоненциальный backoff и счётчики скорости.
+
+### Состояние и статистика
+
+- `blocked_urls` — URL, запрещённые robots.txt; они не запрашиваются и
+  логируются через warning, а в `failed_urls` получают причину
+  `"заблокировано robots.txt"`;
+- `get_speed_stats()` — `requests`, `current_rps`, `avg_delay_seconds`,
+  `total_wait_seconds`, `blocked_by_robots`;
+- `rate_limiter.get_stats()` считает запросы и интервалы между их стартами;
+  `current_rps` — по последним 20 запросам.
+
+### Алгоритм
+
+1. `fetch_url(url)` выбирает User-Agent (из `user_agents` по кругу или
+   `user_agent`). Если `respect_robots=True`, загружает/берёт из кэша
+   `robots.txt` для домена и проверяет `can_fetch(url, user_agent)`.
+   Запрещённый URL логируется, добавляется в `blocked_urls` и не запрашивается.
+2. Для разрешённого URL вычисляется `Crawl-delay` для текущего User-Agent.
+   Перед каждой попыткой вызывается `rate_limiter.acquire(domain,
+   crawl_delay=...)`; тем самым учитываются `requests_per_second`,
+   `min_delay` и `Crawl-delay`.
+3. Запрос выполняется с заголовком `User-Agent` выбранного агента. Ошибки
+   (`TimeoutError`, `ClientResponseError`, `ClientError`) логируются.
+4. При неудаче и наличии попыток выполняется `await asyncio.sleep(backoff_delay(attempt))`,
+   где задержка равна `backoff_base * 2**attempt`, затем запрос повторяется
+   (снова через `rate_limiter.acquire`).
+5. `crawl(...)` перед стартом сбрасывает `blocked_urls`, счётчики
+   `RateLimiter` и перебирает User-Agent с начала. Дальше работает обход
+   Дня 3; после него blocked URL получают понятную причину в `failed_urls`
+   и записывается итоговая статистика скорости.
+6. `demo_day4()` поднимает локальный сайт с `/robots.txt` (`Disallow:
+   /private`, `Allow: /private/public`, `Crawl-delay: 0.2`), обходит его с
+   `requests_per_second=2.0`, `min_delay=0.5`, `respect_robots=True` и
+   печатает статистику и список заблокированных URL.
+
+### Тестирование
+
+Тесты Дня 4: лимит одного домена, независимость разных доменов и общий
+лимит при `per_domain=False`, парсинг и кэш robots.txt, `Disallow`/`Allow`,
+`Crawl-delay` и User-Agent-группы, блокировка URL без запроса и запись в
+`blocked_urls`, `min_delay`, отправка и ротация `User-Agent`,
+экспоненциальный backoff после HTTP 500.
